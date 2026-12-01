@@ -6,7 +6,7 @@ import math
 from typing import Optional
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize
-from PySide6.QtGui import QFontMetrics, QGuiApplication
+from PySide6.QtGui import QFontMetrics, QGuiApplication, QScreen
 
 from settings import clamp_scale
 from ui.theme import (
@@ -81,12 +81,14 @@ class LayoutMixin:
         mini = bool(mini)
         if scale == self._scale and mini == self._mini:
             return
+        self._dock_reset()  # новый размер — с настоящего места, а не от края
         self._scale = scale
         self._mini = mini
         self._apply_size()
         if clamp:
             self._clamp_to_screen()
         self._set_volume_open(False)
+        self._sync_pause_timer()
         self._sync_ring_timer()
         self._restart_marquee()
         self.update()
@@ -116,10 +118,6 @@ class LayoutMixin:
         area = screen.availableGeometry()
         margin = round(SHADOW_MARGIN * self._effective_scale())
 
-        def has_neighbour(point: QPoint) -> bool:
-            other = QGuiApplication.screenAt(point)
-            return other is not None and other is not screen
-
         def snap(start: int, size: int, lo: int, hi: int, mid: int, horizontal: bool) -> int:
             """Один из краёв (lo — левый/верхний, hi — правый/нижний, включительно)."""
             card_lo = start + margin
@@ -129,9 +127,9 @@ class LayoutMixin:
             best: Optional[tuple[int, int]] = None  # (расстояние, новое start)
             probe_lo = QPoint(lo - 1, mid) if horizontal else QPoint(mid, lo - 1)
             probe_hi = QPoint(hi + 1, mid) if horizontal else QPoint(mid, hi + 1)
-            if abs(near_lo) <= SNAP_DISTANCE and not has_neighbour(probe_lo):
+            if abs(near_lo) <= SNAP_DISTANCE and not self._has_neighbour(screen, probe_lo):
                 best = (abs(near_lo), lo - margin)
-            if abs(near_hi) <= SNAP_DISTANCE and not has_neighbour(probe_hi):
+            if abs(near_hi) <= SNAP_DISTANCE and not self._has_neighbour(screen, probe_hi):
                 if best is None or abs(near_hi) < best[0]:
                     best = (abs(near_hi), hi + 1 - size + margin)
             return start if best is None else best[1]
@@ -139,6 +137,12 @@ class LayoutMixin:
         x = snap(pos.x(), self.width(), area.left(), area.right(), center.y(), True)
         y = snap(pos.y(), self.height(), area.top(), area.bottom(), center.x(), False)
         return QPoint(x, y)
+
+    @staticmethod
+    def _has_neighbour(screen: QScreen, point: QPoint) -> bool:
+        """Лежит ли в точке за краем другой монитор."""
+        other = QGuiApplication.screenAt(point)
+        return other is not None and other is not screen
 
     def _clamp_to_screen(self) -> None:
         """После смены размера не даём окну уехать за край экрана."""
@@ -177,7 +181,9 @@ class LayoutMixin:
         self.move(nx, ny)
 
     def save_position(self) -> None:
-        self.position_changed.emit(self.x(), self.y())
+        # Пока виджет сдвинут к краю, настоящая позиция — «дом».
+        pos = self._dock_home if self._dock_home is not None else self.pos()
+        self.position_changed.emit(pos.x(), pos.y())
 
     def _center_bottom_right(self) -> None:
         screen = QGuiApplication.primaryScreen()

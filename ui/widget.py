@@ -23,7 +23,7 @@
 Устройство пакета ``ui``: ``theme`` (константы), ``glyphs`` (значки),
 ``imaging`` (картинки и цвет), ``layout`` (геометрия), ``painting``
 (отрисовка), ``marquee`` (бегущая строка), ``interaction`` (ввод),
-``widget`` (само окно).
+``dock`` (язычок на паузе), ``widget`` (само окно).
 """
 
 from __future__ import annotations
@@ -36,8 +36,9 @@ from PySide6.QtGui import QCloseEvent, QColor, QFont, QPixmap, QResizeEvent
 from PySide6.QtWidgets import QWidget
 
 from audio_volume import MasterVolume
-from settings import Settings, clamp_scale
+from settings import PAUSE_DOCK, PAUSE_NONE, Settings, clamp_scale
 from ui.anim import Tween, ease_in_out_cubic, ease_out_cubic, spring, system_animations_enabled
+from ui.dock import DockMixin, DockState
 from ui.glyphs import LINE_GLYPHS, RING_SAMPLES, ring_samples, glyph_path, ring_path
 from ui.imaging import blur_pixmap, cover_accent, format_time
 from ui.interaction import InteractionMixin
@@ -89,7 +90,9 @@ __all__ = [
 ]
 
 
-class NowPlayingWidget(LayoutMixin, PaintingMixin, MarqueeMixin, InteractionMixin, QWidget):
+class NowPlayingWidget(
+    LayoutMixin, PaintingMixin, MarqueeMixin, InteractionMixin, DockMixin, QWidget
+):
     """Окно «Now Playing»: состояние, данные плеера и видимость.
 
     Отрисовка, геометрия, бегущая строка и ввод — в миксинах.
@@ -129,6 +132,7 @@ class NowPlayingWidget(LayoutMixin, PaintingMixin, MarqueeMixin, InteractionMixi
         self._init_tweens()
         self._init_timers()
         self._init_text()
+        self._init_dock()
 
     def _init_state(self) -> None:
         """Данные плеера, видимость и состояние мыши."""
@@ -294,9 +298,10 @@ class NowPlayingWidget(LayoutMixin, PaintingMixin, MarqueeMixin, InteractionMixi
         """
         self.settings = settings
         self.set_display_mode(settings.scale, settings.mini, notify=False)
-        # «Прятать на паузе» включили/выключили или поменяли задержку.
+        # Действие на паузе или его задержку могли поменять.
         self._pause_timer.stop()
         self._pause_hidden = False
+        self._dock_reset()
         self._sync_pause_timer()
         self._apply_window_opacity()
         on_top = bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
@@ -362,12 +367,17 @@ class NowPlayingWidget(LayoutMixin, PaintingMixin, MarqueeMixin, InteractionMixi
         self._tl_clock.restart()
         started = bool(is_playing) and not self._is_playing
         self._is_playing = bool(is_playing)
-        if started and (self._dismissed or self._pause_hidden):
+        if started:
             # Скрыт крестиком или долгой паузой — музыка снова играет:
             # показываемся. Смена трека без паузы сюда не попадает.
+            was_hidden = (
+                self._dismissed or self._pause_hidden or self._dock_home is not None
+            )
             self._dismissed = False
             self._pause_hidden = False
-            self._apply_visibility()
+            self._dock_leave()
+            if was_hidden:
+                self._apply_visibility()
         self._sync_pause_timer()
         self._sync_ring_timer()
         self._play_morph.to(
@@ -400,23 +410,28 @@ class NowPlayingWidget(LayoutMixin, PaintingMixin, MarqueeMixin, InteractionMixi
         self._update_tooltip()
         self.update()
 
-    # -- прятать на паузе -----------------------------------------------------
+    # -- долгая пауза: спрятать или убрать за край ----------------------------
 
     def _sync_pause_timer(self) -> None:
         """На паузе (с медиа) — отсчёт до скрытия; играет — отсчёт не нужен."""
-        if not self.settings.hide_on_pause or self._is_playing or not self._has_media:
+        off = self.settings.pause_action == PAUSE_NONE
+        if off or self._is_playing or not self._has_media:
             self._pause_timer.stop()
             return
-        if self._pause_hidden or self._pause_timer.isActive():
+        away = self._pause_hidden or self._dock_state is not DockState.NORMAL
+        if away or self._pause_timer.isActive():
             return
-        self._pause_timer.start(max(1, self.settings.hide_on_pause_delay) * 1000)
+        self._pause_timer.start(max(1, self.settings.pause_delay) * 1000)
 
     def _on_pause_timeout(self) -> None:
-        if self._is_playing or not self._has_media:
+        if self._is_playing or not self._has_media or not self._should_be_visible():
             return
-        if self._mouse_inside:
+        if self._dock_busy():
             # Пользователь сейчас работает с виджетом — не прячемся из-под курсора.
             self._pause_timer.start(2000)
+            return
+        if self.settings.pause_action == PAUSE_DOCK:
+            self._dock()
             return
         logger.info("UI: пауза дольше заданного — виджет спрятан до воспроизведения")
         self._pause_hidden = True
@@ -501,6 +516,7 @@ class NowPlayingWidget(LayoutMixin, PaintingMixin, MarqueeMixin, InteractionMixi
         self._title = ""
         self._artist = ""
         self._apply_cover(None)
+        self._dock_reset()  # без медиа язычок не нужен
         self.set_playing(False)
         self.set_modes(None)  # нет плеера — нет и режимов
         self.set_timeline(0.0, 0.0)
@@ -512,7 +528,11 @@ class NowPlayingWidget(LayoutMixin, PaintingMixin, MarqueeMixin, InteractionMixi
         """Скрытие/показ из трея (побеждает над настройкой «прятать без медиа»)."""
         self._user_hidden = bool(hidden)
         if not hidden:
-            self._dismissed = False  # «Показать» из трея/ярлыка снимает и крестик
+            # «Показать» из трея/ярлыка снимает крестик и долгую паузу.
+            self._dismissed = False
+            self._pause_hidden = False
+            self._dock_reset()
+            self._sync_pause_timer()
         self._apply_visibility()
 
     def dismiss(self) -> None:
@@ -523,6 +543,9 @@ class NowPlayingWidget(LayoutMixin, PaintingMixin, MarqueeMixin, InteractionMixi
         плеере). Полный выход — ПКМ → «Закрыть» или «Выход» в трее.
         """
         self._dismissed = True
+        # Совсем, без язычка; домой окно вернётся, когда погаснет (hideEvent).
+        self._dock_state = DockState.NORMAL
+        self._dock_retract.stop()
         self._set_hover(None)
         self._apply_visibility()
 
@@ -545,6 +568,8 @@ class NowPlayingWidget(LayoutMixin, PaintingMixin, MarqueeMixin, InteractionMixi
     def _should_be_visible(self) -> bool:
         if self._user_hidden or self._dismissed or self._pause_hidden:
             return False
+        if self._dock_state is DockState.DOCKED:
+            return False
         return self._has_media or not self.settings.hide_when_no_media
 
     def _apply_visibility(self) -> None:
@@ -553,6 +578,7 @@ class NowPlayingWidget(LayoutMixin, PaintingMixin, MarqueeMixin, InteractionMixi
             self._fade_window_in()
         else:
             self._fade_window_out()
+        self._sync_dock_tab()  # крестик/трей прячут и язычок; цвет — по обложке
 
     def _fade_window_in(self) -> None:
         self._target_visible = True
@@ -666,6 +692,10 @@ class NowPlayingWidget(LayoutMixin, PaintingMixin, MarqueeMixin, InteractionMixi
 
     def hideEvent(self, event) -> None:  # noqa: N802
         super().hideEvent(event)
+        self._mouse_inside = False
+        if self._dock_state is DockState.NORMAL:
+            self._dock_restore()
+        self._sync_dock_tab()
         self._ring_timer.stop()
         self._marquee_frame.stop()
         self._marquee_pause.stop()
@@ -678,4 +708,5 @@ class NowPlayingWidget(LayoutMixin, PaintingMixin, MarqueeMixin, InteractionMixi
         self.save_position()
         self._user_hidden = True
         self._target_visible = False
+        self._dock_reset()
         super().closeEvent(event)

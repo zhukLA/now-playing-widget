@@ -50,6 +50,7 @@ _IID_ENDPOINT_VOLUME = "5CDF2C82-841E-4546-9722-0CF74078229A"
 # Индексы методов в vtable (IUnknown занимает 0..2).
 _ENUM_GET_DEFAULT = 4  # IMMDeviceEnumerator::GetDefaultAudioEndpoint
 _DEV_ACTIVATE = 3  # IMMDevice::Activate
+_DEV_GET_ID = 5  # IMMDevice::GetId
 _VOL_SET_SCALAR = 7  # IAudioEndpointVolume::SetMasterVolumeLevelScalar
 _VOL_GET_SCALAR = 9  # IAudioEndpointVolume::GetMasterVolumeLevelScalar
 _VOL_SET_MUTE = 14
@@ -72,24 +73,60 @@ def _release(obj: Optional[c_void_p]) -> None:
 
 
 class MasterVolume:
-    """Мастер-громкость: ``get()`` → 0..1, ``set(0..1)``, ``muted``/``set_muted``."""
+    """Мастер-громкость: ``get()`` → 0..1, ``set(0..1)``, ``muted``/``set_muted``.
+
+    Устройство вывода по умолчанию может смениться (подключили наушники),
+    поэтому ``get()`` каждый раз сверяет его и при смене переключается на
+    новое. Фонового опроса нет: проверка происходит только тогда, когда
+    громкость действительно нужна (наведение, колесо, клавиши).
+    """
 
     def __init__(self) -> None:
         self._endpoint: Optional[c_void_p] = None
+        self._device_id: Optional[str] = None
         if sys.platform != "win32":
             return
         try:
-            self._endpoint = self._open_endpoint()
+            # Qt обычно уже инициализировал COM в этом потоке; S_FALSE и
+            # RPC_E_CHANGED_MODE здесь не ошибки.
+            ctypes.windll.ole32.CoInitializeEx(None, 2)  # COINIT_APARTMENTTHREADED
         except Exception:  # noqa: BLE001
-            logger.warning("системная громкость недоступна", exc_info=True)
-            self._endpoint = None
+            logger.warning("COM недоступен", exc_info=True)
+            return
+        self.sync_device()
+        if self._endpoint is None:
+            logger.warning("системная громкость недоступна")
+
+    def sync_device(self) -> None:
+        """Переключиться на текущее устройство по умолчанию, если оно сменилось."""
+        if sys.platform != "win32":
+            return
+        device = None
+        try:
+            device = self._default_device()
+            device_id = self._read_device_id(device)
+            if self._endpoint is not None and device_id == self._device_id:
+                return
+            endpoint = self._activate(device)
+        except Exception:  # noqa: BLE001 — устройств вывода нет
+            logger.debug("устройство вывода не открылось", exc_info=True)
+            self._replace_endpoint(None, None)
+            return
+        finally:
+            _release(device)
+        if self._device_id is not None:
+            logger.info("громкость: сменилось устройство вывода")
+        self._replace_endpoint(endpoint, device_id)
+
+    def _replace_endpoint(self, endpoint: Optional[c_void_p], device_id: Optional[str]) -> None:
+        old, self._endpoint = self._endpoint, endpoint
+        self._device_id = device_id
+        _release(old)
 
     @staticmethod
-    def _open_endpoint() -> Optional[c_void_p]:
+    def _default_device() -> c_void_p:
+        """IMMDevice вывода по умолчанию (освобождает вызывающий)."""
         ole32 = ctypes.windll.ole32
-        # Qt обычно уже инициализировал COM в этом потоке; S_FALSE и
-        # RPC_E_CHANGED_MODE здесь не ошибки.
-        ole32.CoInitializeEx(None, 2)  # COINIT_APARTMENTTHREADED
         enumerator = c_void_p()
         hr = ole32.CoCreateInstance(
             byref(_guid(_CLSID_ENUMERATOR)),
@@ -109,15 +146,29 @@ class MasterVolume:
                 raise OSError(f"GetDefaultAudioEndpoint: 0x{hr & 0xFFFFFFFF:08X}")
         finally:
             _release(enumerator)
-        endpoint = c_void_p()
+        return device
+
+    @staticmethod
+    def _read_device_id(device: c_void_p) -> str:
+        """IMMDevice::GetId — строка, уникальная для устройства."""
+        raw = c_void_p()
+        hr = _method(device, _DEV_GET_ID, POINTER(c_void_p))(device, byref(raw))
+        if hr != 0 or not raw:
+            raise OSError(f"GetId: 0x{hr & 0xFFFFFFFF:08X}")
         try:
-            hr = _method(
-                device, _DEV_ACTIVATE, POINTER(_GUID), c_uint, c_void_p, POINTER(c_void_p)
-            )(device, byref(_guid(_IID_ENDPOINT_VOLUME)), _CLSCTX_ALL, None, byref(endpoint))
-            if hr != 0 or not endpoint:
-                raise OSError(f"Activate: 0x{hr & 0xFFFFFFFF:08X}")
+            return ctypes.wstring_at(raw)
         finally:
-            _release(device)
+            ctypes.windll.ole32.CoTaskMemFree(raw)
+
+    @staticmethod
+    def _activate(device: c_void_p) -> c_void_p:
+        """IAudioEndpointVolume устройства."""
+        endpoint = c_void_p()
+        hr = _method(
+            device, _DEV_ACTIVATE, POINTER(_GUID), c_uint, c_void_p, POINTER(c_void_p)
+        )(device, byref(_guid(_IID_ENDPOINT_VOLUME)), _CLSCTX_ALL, None, byref(endpoint))
+        if hr != 0 or not endpoint:
+            raise OSError(f"Activate: 0x{hr & 0xFFFFFFFF:08X}")
         return endpoint
 
     @property
@@ -125,7 +176,8 @@ class MasterVolume:
         return self._endpoint is not None
 
     def get(self) -> Optional[float]:
-        """Текущая громкость 0..1 или None, если недоступна."""
+        """Громкость текущего устройства 0..1 или None, если недоступна."""
+        self.sync_device()
         ep = self._endpoint
         if ep is None:
             return None
@@ -138,10 +190,17 @@ class MasterVolume:
         return float(value.value) if hr == 0 else None
 
     def set(self, level: float) -> bool:
+        level = max(0.0, min(1.0, float(level)))
+        if self._set_scalar(level):
+            return True
+        # Устройство могли отключить прямо во время перетаскивания ползунка.
+        self.sync_device()
+        return self._set_scalar(level)
+
+    def _set_scalar(self, level: float) -> bool:
         ep = self._endpoint
         if ep is None:
             return False
-        level = max(0.0, min(1.0, float(level)))
         try:
             hr = _method(ep, _VOL_SET_SCALAR, c_float, c_void_p)(ep, c_float(level), None)
         except Exception:  # noqa: BLE001

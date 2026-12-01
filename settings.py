@@ -48,7 +48,6 @@ _BOOL_FIELDS = (
     "autostart_enabled",
     "mini",
     "snap_to_edges",
-    "hide_on_pause",
     "idle_translucent",
     "ring_from_cover",
 )
@@ -56,9 +55,16 @@ _BOOL_FIELDS = (
 _NUMBER_FIELDS: dict[str, tuple[type, float, float]] = {
     "scale": (float, MIN_SCALE, 1.0),
     "no_media_delay": (float, 0.0, 10.0),
-    "hide_on_pause_delay": (int, 1, 600),
+    "pause_delay": (int, 1, 600),
     "idle_opacity": (int, 20, 100),
 }
+
+
+#: Что делать на долгой паузе: ничего / спрятать / убрать за край (язычок).
+PAUSE_NONE = "none"
+PAUSE_HIDE = "hide"
+PAUSE_DOCK = "dock"
+PAUSE_ACTIONS = (PAUSE_NONE, PAUSE_HIDE, PAUSE_DOCK)
 
 
 @dataclass
@@ -76,9 +82,9 @@ class Settings:
     snap_to_edges: bool = True
     #: Сколько ждать (с), прежде чем признать «медиа нет» — провал между треками.
     no_media_delay: float = 2.5
-    #: Прятать виджет, если трек стоит на паузе дольше hide_on_pause_delay секунд.
-    hide_on_pause: bool = False
-    hide_on_pause_delay: int = 10
+    #: Что делать, если трек стоит на паузе дольше pause_delay секунд.
+    pause_action: str = PAUSE_DOCK
+    pause_delay: int = 30
     #: Полупрозрачность, когда мышь не над виджетом (idle_opacity — в процентах).
     idle_translucent: bool = True
     idle_opacity: int = 60
@@ -90,6 +96,7 @@ class Settings:
         """Строит настройки из (возможно битого) словаря: неизвестные ключи игнорируются."""
         if not isinstance(data, dict):
             return cls()
+        data = _migrate(data)
         known = {f.name for f in fields(cls)}
         values: dict[str, Any] = {}
         for key, value in data.items():
@@ -104,6 +111,9 @@ class Settings:
                 except (TypeError, ValueError, OverflowError):
                     continue  # битое значение — остаётся значение по умолчанию
                 values[key] = kind(min(high, max(low, number)))
+            elif key == "pause_action":
+                if value in PAUSE_ACTIONS:
+                    values[key] = value
             elif key in ("x", "y"):
                 if value is None:
                     values[key] = None
@@ -116,6 +126,16 @@ class Settings:
 
     def to_dict(self) -> dict[str, Any]:
         return {f.name: getattr(self, f.name) for f in fields(self)}
+
+
+def _migrate(data: dict[str, Any]) -> dict[str, Any]:
+    """Старый флажок «прятать на паузе» → pause_action/pause_delay."""
+    if "pause_action" in data or not data.get("hide_on_pause"):
+        return data
+    migrated = {**data, "pause_action": PAUSE_HIDE}
+    if "hide_on_pause_delay" in data:
+        migrated.setdefault("pause_delay", data["hide_on_pause_delay"])
+    return migrated
 
 
 class SettingsStore:

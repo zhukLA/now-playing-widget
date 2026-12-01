@@ -5,6 +5,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
@@ -18,7 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from settings import MIN_SCALE, Settings
+from settings import MIN_SCALE, PAUSE_DOCK, PAUSE_HIDE, PAUSE_NONE, Settings
 
 
 def _row(*widgets: QWidget) -> QWidget:
@@ -45,10 +46,18 @@ class SettingsDialog(QDialog):
         self._top = QCheckBox("Поверх всех окон", self)
         self._hide = QCheckBox("Прятать виджет, когда нет медиа", self)
         self._autostart = QCheckBox("Запускать вместе с Windows", self)
-        self._hide_pause = QCheckBox("Прятать на паузе через", self)
-        self._hide_pause_delay = QSpinBox(self)
-        self._hide_pause_delay.setRange(1, 600)
-        self._hide_pause_delay.setSuffix(" с")
+        self._pause_action = QComboBox(self)
+        self._pause_action.addItem("ничего не делать", PAUSE_NONE)
+        self._pause_action.addItem("спрятать", PAUSE_HIDE)
+        self._pause_action.addItem("убрать за край (язычок)", PAUSE_DOCK)
+        self._pause_delay = QSpinBox(self)
+        self._pause_delay.setRange(1, 600)
+        self._pause_delay.setSuffix(" с")
+        self._pause_action.currentIndexChanged.connect(
+            lambda _i: self._pause_delay.setEnabled(
+                self._pause_action.currentData() != PAUSE_NONE
+            )
+        )
         self._no_media_delay = QDoubleSpinBox(self)
         self._no_media_delay.setRange(0.0, 10.0)
         self._no_media_delay.setSingleStep(0.5)
@@ -64,7 +73,9 @@ class SettingsDialog(QDialog):
         b.addWidget(self._top)
         b.addWidget(self._hide)
         b.addWidget(self._autostart)
-        b.addWidget(_row(self._hide_pause, self._hide_pause_delay))
+        b.addWidget(
+            _row(QLabel("На паузе:"), self._pause_action, QLabel("через"), self._pause_delay)
+        )
         b.addWidget(_row(QLabel("Задержка «нет медиа» между треками:"), self._no_media_delay))
 
         # --- Вид ---
@@ -116,8 +127,9 @@ class SettingsDialog(QDialog):
         self._top.setChecked(s.always_on_top)
         self._hide.setChecked(s.hide_when_no_media)
         self._autostart.setChecked(s.autostart_enabled)
-        self._hide_pause.setChecked(s.hide_on_pause)
-        self._hide_pause_delay.setValue(s.hide_on_pause_delay)
+        self._pause_action.setCurrentIndex(self._pause_action.findData(s.pause_action))
+        self._pause_delay.setValue(s.pause_delay)
+        self._pause_delay.setEnabled(s.pause_action != PAUSE_NONE)
         self._no_media_delay.setValue(s.no_media_delay)
         self._scale.setValue(round(s.scale * 100))
         self._scale_label.setText(f"{self._scale.value()}%")
@@ -136,8 +148,8 @@ class SettingsDialog(QDialog):
         s.always_on_top = self._top.isChecked()
         s.hide_when_no_media = self._hide.isChecked()
         s.autostart_enabled = self._autostart.isChecked()
-        s.hide_on_pause = self._hide_pause.isChecked()
-        s.hide_on_pause_delay = self._hide_pause_delay.value()
+        s.pause_action = self._pause_action.currentData()
+        s.pause_delay = self._pause_delay.value()
         s.no_media_delay = round(self._no_media_delay.value(), 1)
         s.mini = self._mini.isChecked()
         # Масштаб, заданный мышью (например 0.677), не округляем, если

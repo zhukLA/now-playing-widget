@@ -188,7 +188,7 @@ def test_ring_color_follows_setting(make_widget) -> None:
 
 
 def test_hide_on_pause_after_delay_and_return_on_play(make_widget) -> None:
-    w = make_widget(Settings(hide_on_pause=True, hide_on_pause_delay=5))
+    w = make_widget(Settings(pause_action="hide", pause_delay=5))
     w.set_playing(True)
     w.set_playing(False)
     assert w._pause_timer.isActive() and w._pause_timer.interval() == 5000
@@ -199,15 +199,15 @@ def test_hide_on_pause_after_delay_and_return_on_play(make_widget) -> None:
 
 
 def test_hide_on_pause_waits_while_mouse_over_widget(make_widget) -> None:
-    w = make_widget(Settings(hide_on_pause=True))
+    w = make_widget(Settings(pause_action="hide"))
     w.set_playing(False)
     w._mouse_inside = True
     w._on_pause_timeout()
     assert w.isVisible() and w._pause_timer.isActive()
 
 
-def test_hide_on_pause_off_by_default(make_widget) -> None:
-    w = make_widget()
+def test_pause_action_can_be_off(make_widget) -> None:
+    w = make_widget(Settings(pause_action="none"))
     w.set_playing(False)
     assert not w._pause_timer.isActive()
 
@@ -327,15 +327,15 @@ def test_new_settings_parse_and_clamp() -> None:
         {
             "snap_to_edges": 0,
             "no_media_delay": 99,
-            "hide_on_pause": 1,
-            "hide_on_pause_delay": 0,
+            "pause_action": "hide",
+            "pause_delay": 0,
             "idle_opacity": 5,
             "ring_from_cover": False,
         }
     )
     assert s.snap_to_edges is False
     assert s.no_media_delay == 10.0
-    assert s.hide_on_pause is True and s.hide_on_pause_delay == 1
+    assert s.pause_action == "hide" and s.pause_delay == 1
     assert s.idle_opacity == 20
     assert s.ring_from_cover is False
     assert Settings.from_dict({"idle_opacity": "мусор"}).idle_opacity == 60
@@ -345,12 +345,12 @@ def test_new_settings_parse_and_clamp() -> None:
 def test_settings_dialog_roundtrip(qapp) -> None:
     from ui.settings_dialog import SettingsDialog
 
-    original = Settings(scale=0.677, hide_on_pause=True, hide_on_pause_delay=30, idle_opacity=45)
+    original = Settings(scale=0.677, pause_action="hide", pause_delay=45, idle_opacity=45)
     dialog = SettingsDialog(original)
     result = dialog.result_settings
     # Ничего не трогали — масштаб, заданный мышью, не округлился.
     assert result.scale == pytest.approx(0.677)
-    assert result.hide_on_pause and result.hide_on_pause_delay == 30
+    assert result.pause_action == "hide" and result.pause_delay == 45
     assert result.idle_opacity == 45
     dialog._scale.setValue(80)
     dialog._snap.setChecked(False)

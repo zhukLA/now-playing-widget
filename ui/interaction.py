@@ -10,11 +10,13 @@ from PySide6.QtGui import QAction, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import QMenu
 
 from ui.anim import ease_in_out_cubic, ease_out_cubic, spring
+from ui.dock import DockState
 from ui.glyphs import ring_samples
 from ui.imaging import elide
 from ui.theme import (
     BUTTONS_IN_MS,
     BUTTONS_OUT_MS,
+    DOCK_RETRACT_MS,
     EXTRA_NAMES,
     HOVER_IN_MS,
     HOVER_OUT_MS,
@@ -78,6 +80,8 @@ class InteractionMixin:
 
     def enterEvent(self, event) -> None:  # noqa: N802
         self._mouse_inside = True
+        # Могли подключить наушники: берём громкость текущего устройства.
+        self._refresh_volume()
         self._buttons.to(1.0, BUTTONS_IN_MS, ease_out_cubic)
         self._hover_mix.to(1.0, HOVER_IN_MS, ease_out_cubic)
         super().enterEvent(event)
@@ -92,6 +96,8 @@ class InteractionMixin:
             self._set_volume_open(False)
         if not self._resizing:
             self._set_grip_hover(False)
+        if self._dock_state is DockState.PEEK:
+            self._dock_retract.start(DOCK_RETRACT_MS)
         super().leaveEvent(event)
 
     # -- обложка и кольцо: время трека, перемотка -----------------------------
@@ -266,6 +272,7 @@ class InteractionMixin:
             delta = event.globalPosition().toPoint() - self._press_global
             if not self._drag_moved and manhattan(delta) > 3:
                 self._drag_moved = True
+                self._dock_forget()  # перетащили — новое место и есть настоящее
                 self._release_press()  # начали тащить — это не нажатие кнопки
                 self._ring_pressed = False  # и не клик по кольцу
                 self._set_hover(None)
@@ -296,6 +303,7 @@ class InteractionMixin:
             pos = self._to_logical(event.position())
             if self._grip_rect().contains(pos):
                 # Угол: тянем — меняется размер (а не двигается окно).
+                self._dock_forget()
                 self._resizing = True
                 self._resize_start_global = event.globalPosition().toPoint()
                 self._resize_start_width = self.width()
@@ -407,9 +415,10 @@ class InteractionMixin:
         self._on_button_clicked(name)
 
     def _key_volume(self, step: float) -> None:
+        # Сначала сверяем устройство: оно могло появиться или смениться.
+        self._refresh_volume()
         if not self._volume_backend.available:
             return
-        self._refresh_volume()
         self._set_volume(self._volume_level + step)
         if not self._mini:
             self._set_volume_open(True)
