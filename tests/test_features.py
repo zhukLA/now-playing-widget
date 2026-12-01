@@ -76,9 +76,9 @@ def _seekable(w, duration=200.0, position=20.0):
 
 
 def _ring_point(w, fraction: float) -> QPoint:
-    from ui.widget import RING_SAMPLES, _ring_samples
+    from ui.widget import RING_SAMPLES, ring_samples
 
-    samples = _ring_samples(*w._ring_cache_key())
+    samples = ring_samples(*w._ring_cache_key())
     x, y = samples[int(fraction * RING_SAMPLES) % RING_SAMPLES]
     return QPoint(round(x), round(y))
 

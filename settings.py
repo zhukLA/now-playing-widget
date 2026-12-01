@@ -35,6 +35,12 @@ def default_config_dir() -> Path:
 #: Минимальный масштаб полного режима (дальше — мини-режим из трёх кнопок).
 MIN_SCALE = 0.6
 
+
+def clamp_scale(value: float) -> float:
+    """Масштаб в допустимых пределах: MIN_SCALE…1.0."""
+    return min(1.0, max(MIN_SCALE, float(value)))
+
+
 #: Булевы поля настроек.
 _BOOL_FIELDS = (
     "always_on_top",

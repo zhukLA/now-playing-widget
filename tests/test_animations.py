@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+import ui.marquee as marquee_mod
 import ui.widget as widget_mod
 from media_controller import make_solid_png
 from settings import Settings
@@ -188,7 +189,7 @@ def test_play_pause_morph_and_cover_spring(awidget, pump) -> None:
 
 
 def test_marquee_pauses_then_scrolls(awidget, pump, monkeypatch) -> None:
-    monkeypatch.setattr(widget_mod, "MARQUEE_PAUSE_MS", 50)
+    monkeypatch.setattr(marquee_mod, "MARQUEE_PAUSE_MS", 50)
     awidget.set_track(LONG_TITLE, "Artist", None)
     assert awidget._title_overflows()
     assert awidget._marquee_pause.isActive(), "сначала строка стоит"
@@ -198,8 +199,8 @@ def test_marquee_pauses_then_scrolls(awidget, pump, monkeypatch) -> None:
 
 
 def test_marquee_wraps_and_pauses_again(awidget, pump, monkeypatch) -> None:
-    monkeypatch.setattr(widget_mod, "MARQUEE_PAUSE_MS", 10)
-    monkeypatch.setattr(widget_mod, "MARQUEE_SPEED", 4000.0)
+    monkeypatch.setattr(marquee_mod, "MARQUEE_PAUSE_MS", 10)
+    monkeypatch.setattr(marquee_mod, "MARQUEE_SPEED", 4000.0)
     awidget.set_track(LONG_TITLE, "Artist", None)
     assert pump(lambda: awidget._marquee_offset > 0.0)
     # Полный круг → сброс в 0 и новая пауза.
@@ -207,7 +208,7 @@ def test_marquee_wraps_and_pauses_again(awidget, pump, monkeypatch) -> None:
 
 
 def test_track_change_restarts_marquee(awidget, pump, monkeypatch) -> None:
-    monkeypatch.setattr(widget_mod, "MARQUEE_PAUSE_MS", 10)
+    monkeypatch.setattr(marquee_mod, "MARQUEE_PAUSE_MS", 10)
     awidget.set_track(LONG_TITLE, "Artist", None)
     assert pump(lambda: awidget._marquee_offset > 1.0)
     awidget.set_track(LONG_TITLE + " (Remix)", "Artist", None)

@@ -255,12 +255,26 @@ iscc installer.iss
 ```
 now-playing-widget/
 ├── main.py                 # точка входа: single-instance, трей, связка UI и контроллера
-├── media_controller.py     # SMTC + asyncio-цикл в QThread + MOCK-режим
+├── media_controller.py     # контроллер: SMTC + asyncio-цикл в QThread
+├── media/                  # части контроллера
+│   ├── models.py           # трек, режимы, позиция: данные и их разбор
+│   ├── commands.py         # вызовы SMTC-сессии (управление, перемотка)
+│   ├── sessions.py         # какой плеер показывать, названия приложений
+│   ├── players.py          # список и выбор плееров
+│   ├── cover.py            # чтение обложки и повторные попытки
+│   └── mock.py             # MOCK-режим
 ├── settings.py             # JSON-настройки в %APPDATA%\NowPlayingWidget\ (+ автозапуск)
 ├── audio_volume.py         # системная громкость Windows (ctypes/COM, без зависимостей)
 ├── app_log.py              # лог-файл с ротацией + перехват необработанных исключений
 ├── ui/
-│   ├── widget.py           # окно виджета (paintEvent: тень, скругления, кнопки, анимации)
+│   ├── widget.py           # окно: состояние, данные плеера, видимость
+│   ├── layout.py           # геометрия, масштаб, прилипание к краям
+│   ├── painting.py         # отрисовка карточки
+│   ├── marquee.py          # бегущая строка
+│   ├── interaction.py      # мышь, колесо, клавиатура, меню
+│   ├── theme.py            # размеры, цвета, тайминги, надписи
+│   ├── glyphs.py           # значки кнопок и контур кольца
+│   ├── imaging.py          # размытие, цвет из обложки, текст
 │   ├── anim.py             # кривые анимаций, пружина, Tween
 │   └── settings_dialog.py  # диалог настроек
 ├── assets/icon.ico         # иконка (генерируется tools/generate_icon.py)

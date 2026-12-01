@@ -23,690 +23,134 @@
 (title_len=0). Используйте ``inspect.isawaitable`` (см. ``_await_if_needed``).
 
 Среда: ``NOW_PLAYING_DEBUG=1`` — DEBUG-лог; ``NOW_PLAYING_MOCK=1`` — MOCK-режим.
+
+Устройство: пакет ``media`` — ``models`` (разбор данных), ``commands``
+(вызовы сессии), ``sessions`` и ``players`` (несколько плееров),
+``cover`` (обложка), ``mock`` (имитация). Этот модуль — контроллер
+и прежняя точка импорта.
 """
 
 from __future__ import annotations
 
 import asyncio
-import base64
-import binascii
-import hashlib
-import inspect
 import logging
-import os
-import random
-import struct
 import threading
-import zlib
-import time
-from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Any, Callable, Iterable, Mapping, Optional
+from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QObject, QThread, Signal
 
-from app_log import debug_enabled
-from settings import default_config_dir
+from media.commands import (
+    COMMAND_METHODS,
+    PROPS_METHODS,
+    REPEAT_METHOD,
+    SEEK_METHOD,
+    SHUFFLE_METHOD,
+    TICKS_PER_SECOND,
+    get_media_properties,
+    invoke_command,
+    seek_session,
+    set_repeat_mode,
+    set_shuffle,
+)
+from media.cover import COVER_READ_TIMEOUT, COVER_RETRY_DELAYS, cover_sha1, CoverMixin
+from media.mock import (
+    MOCK_ENV_VAR,
+    MOCK_INTERVAL,
+    MOCK_TRACKS,
+    MockSession,
+    MockTrack,
+    is_mock_mode,
+    make_solid_png,
+)
+from media.models import (
+    PLAYBACK_STATUS_PLAYING,
+    REPEAT_ALL,
+    REPEAT_CYCLE,
+    REPEAT_OFF,
+    REPEAT_ONE,
+    to_seconds,
+    PlaybackModes,
+    TrackInfo,
+    has_thumbnail,
+    is_playing_status,
+    next_repeat_mode,
+    parse_media_properties,
+    parse_playback_modes,
+    parse_timeline,
+    repeat_mode_from_winrt,
+    repeat_mode_to_winrt,
+    session_playback_status,
+)
+from media.players import PlayersMixin
+from media.sessions import (
+    session_aumid,
+    same_session,
+    SessionInfo,
+    app_label,
+    choose_session,
+    key_of,
+    pick_session,
+    resolve_in_list,
+    session_keys,
+)
 
 logger = logging.getLogger("npw.media")
 
+__all__ = [
+    "COMMAND_METHODS",
+    "COVER_READ_TIMEOUT",
+    "COVER_RETRY_DELAYS",
+    "MOCK_ENV_VAR",
+    "MOCK_INTERVAL",
+    "MOCK_TRACKS",
+    "MediaController",
+    "MockSession",
+    "MockTrack",
+    "PLAYBACK_STATUS_PLAYING",
+    "PROPS_METHODS",
+    "PlaybackModes",
+    "REFRESH_DEBOUNCE",
+    "REPEAT_ALL",
+    "REPEAT_CYCLE",
+    "REPEAT_METHOD",
+    "REPEAT_OFF",
+    "REPEAT_ONE",
+    "SEEK_METHOD",
+    "SHUFFLE_METHOD",
+    "SessionInfo",
+    "TICKS_PER_SECOND",
+    "TIMELINE_POLL",
+    "TrackInfo",
+    "app_label",
+    "choose_session",
+    "get_media_properties",
+    "has_thumbnail",
+    "invoke_command",
+    "is_mock_mode",
+    "is_playing_status",
+    "key_of",
+    "make_solid_png",
+    "next_repeat_mode",
+    "parse_media_properties",
+    "parse_playback_modes",
+    "parse_timeline",
+    "pick_session",
+    "repeat_mode_from_winrt",
+    "repeat_mode_to_winrt",
+    "resolve_in_list",
+    "seek_session",
+    "session_keys",
+    "session_playback_status",
+    "set_repeat_mode",
+    "set_shuffle",
+]
 
-def _sha1(data: Optional[bytes]) -> Optional[str]:
-    """Хеш байтов обложки (для сравнения «та же картинка или новая»)."""
-    if not data:
-        return None
-    return hashlib.sha1(data).hexdigest()
 
-# ---------------------------------------------------------------------------
-# Константы
-# ---------------------------------------------------------------------------
-
-MOCK_ENV_VAR = "NOW_PLAYING_MOCK"
-
-#: GlobalSystemMediaTransportControlsSessionPlaybackStatus.PLAYING
-PLAYBACK_STATUS_PLAYING = 4
-
-#: Сколько попыток перечитать обложку после смены трека, если она пуста
-#: или совпала с обложкой предыдущего трека (Chrome отдаёт запасную картинку).
-COVER_RETRY_DELAYS = (0.3, 0.6, 1.0, 2.0, 3.0)  # сек, нарастающая пауза
-#: Таймаут одного чтения обложки.
-COVER_READ_TIMEOUT = 2.0  # сек
 #: Дебаунс refresh: события пачкой в пределах этого окна → один refresh.
 REFRESH_DEBOUNCE = 0.15  # сек
-
-#: Период смены трека в MOCK-режиме, сек.
-MOCK_INTERVAL = 6.0
 #: Как часто перечитывать позицию трека у плеера, сек (между опросами
 #: виджет сам двигает кольцо прогресса по своим часам).
 TIMELINE_POLL = 2.0
-
-_MOCK_OFF_VALUES = ("", "0", "false", "no", "off")
-
-#: Имена методов winrt 3.x для команд управления.
-COMMAND_METHODS = {
-    "play_pause": "try_toggle_play_pause_async",
-    "next": "try_skip_next_async",
-    "previous": "try_skip_previous_async",
-}
-
-#: Методы получения свойств: сначала современный async-вариант winrt 3.x.
-PROPS_METHODS = ("try_get_media_properties_async", "try_get_media_properties")
-
-#: Режимы повтора в порядке переключения кнопкой (как в Apple Music):
-#: выкл → весь список → один трек → выкл.
-REPEAT_OFF = "off"
-REPEAT_ALL = "all"
-REPEAT_ONE = "one"
-REPEAT_CYCLE = (REPEAT_OFF, REPEAT_ALL, REPEAT_ONE)
-#: Windows.Media.MediaPlaybackAutoRepeatMode: NONE = 0, TRACK = 1, LIST = 2.
-_REPEAT_TO_WINRT = {REPEAT_OFF: 0, REPEAT_ONE: 1, REPEAT_ALL: 2}
-_REPEAT_FROM_WINRT = {v: k for k, v in _REPEAT_TO_WINRT.items()}
-
-REPEAT_METHOD = "try_change_auto_repeat_mode_async"
-SHUFFLE_METHOD = "try_change_shuffle_active_async"
-
-
-# ---------------------------------------------------------------------------
-# Чистые данные и функции разбора (без Qt и без winrt)
-# ---------------------------------------------------------------------------
-
-
-def is_mock_mode(env: Optional[Mapping[str, str]] = None) -> bool:
-    """True, если включён MOCK-режим (NOW_PLAYING_MOCK=1)."""
-    source = os.environ if env is None else env
-    raw = str(source.get(MOCK_ENV_VAR, "")).strip().lower()
-    return raw not in _MOCK_OFF_VALUES
-
-
-def _text(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        return value
-    return str(value)
-
-
-@dataclass(frozen=True)
-class TrackInfo:
-    """Разобранные данные трека. Не зависит от Qt — удобно для pytest."""
-
-    title: str = ""
-    artist: str = ""
-    cover_bytes: Optional[bytes] = None
-
-    @property
-    def key(self) -> tuple[str, str]:
-        """Ключ дедупликации: ``(title, artist)``."""
-        return (self.title, self.artist)
-
-    @classmethod
-    def from_mapping(cls, data: Any) -> "TrackInfo":
-        """Строит TrackInfo из словаря (используется MOCK и в тестах).
-
-        Обложка — bytes/bytearray/memoryview или base64-строка; некорректные
-        значения отбрасываются в None.
-        """
-        if not isinstance(data, dict):
-            return cls()
-        title = _text(data.get("title"))
-        artist = _text(data.get("artist"))
-        cover: Any = data.get("cover_bytes", data.get("cover"))
-        cover_bytes: Optional[bytes] = None
-        if isinstance(cover, (bytes, bytearray, memoryview)):
-            cover_bytes = bytes(cover) or None
-        elif isinstance(cover, str) and cover:
-            try:
-                cover_bytes = base64.b64decode(cover, validate=True) or None
-            except (binascii.Error, ValueError):
-                cover_bytes = None
-        return cls(title=title, artist=artist, cover_bytes=cover_bytes)
-
-
-def parse_media_properties(props: Any) -> tuple[str, str]:
-    """(title, artist) из WinRT MediaProperties — по duck typing, без импорта winrt."""
-    if props is None:
-        return "", ""
-    title = _text(getattr(props, "title", None))
-    artist = _text(getattr(props, "artist", None))
-    return title, artist
-
-
-def has_thumbnail(props: Any) -> bool:
-    """Есть ли у properties непустой thumbnail (по duck typing)."""
-    if props is None:
-        return False
-    try:
-        return getattr(props, "thumbnail", None) is not None
-    except Exception:
-        logger.warning("чтение свойства thumbnail", exc_info=True)
-        return False
-
-
-def is_playing_status(status: Any) -> bool:
-    """True, если playback_status == PLAYING (значение 4 в WinRT-перечислении)."""
-    if status is None:
-        return False
-    try:
-        return int(status) == PLAYBACK_STATUS_PLAYING
-    except (TypeError, ValueError):
-        return str(getattr(status, "name", "")) == "PLAYING"
-
-
-def session_playback_status(session: Any) -> Any:
-    """playback_status сессии или None, если прочитать не удалось."""
-    if session is None:
-        return None
-    try:
-        playback_info = session.get_playback_info()
-    except Exception:
-        logger.warning("get_playback_info не удался", exc_info=True)
-        return None
-    return getattr(playback_info, "playback_status", None)
-
-
-@dataclass(frozen=True)
-class PlaybackModes:
-    """Повтор и перемешивание текущей сессии.
-
-    ``repeat``/``shuffle`` — None, если плеер их не сообщает;
-    ``*_supported`` — можно ли переключать режим (решает сам плеер).
-    """
-
-    repeat: Optional[str] = None
-    shuffle: Optional[bool] = None
-    repeat_supported: bool = False
-    shuffle_supported: bool = False
-    #: Можно ли перематывать (кликом по кольцу прогресса).
-    seek_supported: bool = False
-
-
-def _unbox(value: Any) -> Any:
-    """IReference<T> может прийти как значение или как обёртка с ``.value``."""
-    if value is None:
-        return None
-    if isinstance(value, (bool, int)):
-        return value
-    inner = getattr(value, "value", value)
-    return inner
-
-
-def repeat_mode_from_winrt(value: Any) -> Optional[str]:
-    """MediaPlaybackAutoRepeatMode (enum/int/None) → "off" | "one" | "all" | None."""
-    value = _unbox(value)
-    if value is None:
-        return None
-    try:
-        return _REPEAT_FROM_WINRT.get(int(value))
-    except (TypeError, ValueError):
-        name = str(getattr(value, "name", "")).upper()
-        return {"NONE": REPEAT_OFF, "TRACK": REPEAT_ONE, "LIST": REPEAT_ALL}.get(name)
-
-
-def repeat_mode_to_winrt(mode: str) -> Any:
-    """"off" | "one" | "all" → значение MediaPlaybackAutoRepeatMode.
-
-    Перечисление берётся из winrt-Windows.Media (ленивый импорт); без пакета
-    — целое число (IntEnum совместим с int).
-    """
-    index = _REPEAT_TO_WINRT[mode]
-    try:
-        from winrt.windows.media import MediaPlaybackAutoRepeatMode  # noqa: PLC0415
-
-        return MediaPlaybackAutoRepeatMode(index)
-    except Exception:  # noqa: BLE001 — нет пакета/другая версия: передаём int
-        return index
-
-
-def next_repeat_mode(current: Optional[str]) -> str:
-    """Следующий режим по кругу выкл → все → один → выкл."""
-    if current not in REPEAT_CYCLE:
-        return REPEAT_ALL
-    return REPEAT_CYCLE[(REPEAT_CYCLE.index(current) + 1) % len(REPEAT_CYCLE)]
-
-
-def parse_playback_modes(playback_info: Any) -> PlaybackModes:
-    """PlaybackModes из GlobalSystemMediaTransportControlsSessionPlaybackInfo."""
-    if playback_info is None:
-        return PlaybackModes()
-    try:
-        repeat = repeat_mode_from_winrt(getattr(playback_info, "auto_repeat_mode", None))
-        shuffle_raw = _unbox(getattr(playback_info, "is_shuffle_active", None))
-        shuffle = None if shuffle_raw is None else bool(shuffle_raw)
-        controls = getattr(playback_info, "controls", None)
-    except Exception:
-        logger.warning("режимы повтора/перемешивания не прочитаны", exc_info=True)
-        return PlaybackModes()
-    if controls is not None:
-        repeat_supported = bool(getattr(controls, "is_repeat_enabled", False))
-        shuffle_supported = bool(getattr(controls, "is_shuffle_enabled", False))
-        seek_supported = bool(getattr(controls, "is_playback_position_enabled", False))
-    else:
-        repeat_supported = repeat is not None
-        shuffle_supported = shuffle is not None
-        seek_supported = False
-    return PlaybackModes(
-        repeat=repeat,
-        shuffle=shuffle,
-        repeat_supported=repeat_supported,
-        shuffle_supported=shuffle_supported,
-        seek_supported=seek_supported,
-    )
-
-
-#: Методы перемотки (позиция в «тиках» TimeSpan по 100 нс).
-SEEK_METHOD = "try_change_playback_position_async"
-TICKS_PER_SECOND = 10_000_000
-
-
-async def seek_session(session: Any, position_s: float) -> bool:
-    """Просит плеер перемотать на абсолютную позицию (сек). True — согласился."""
-    method = getattr(session, SEEK_METHOD, None)
-    if method is None:
-        raise AttributeError(f"у сессии нет метода {SEEK_METHOD}")
-    ticks = max(0, int(round(position_s * TICKS_PER_SECOND)))
-    return bool(await _await_if_needed(method(ticks)))
-
-
-# ---------------------------------------------------------------------------
-# Несколько плееров: ключи и подписи сессий
-# ---------------------------------------------------------------------------
-
-#: Понятные названия для известных AUMID (без учёта регистра, по подстроке).
-_APP_NAMES = (
-    ("spotify", "Spotify"),
-    ("chrome", "Chrome"),
-    ("msedge", "Edge"),
-    ("firefox", "Firefox"),
-    ("opera", "Opera"),
-    ("yandex", "Яндекс Браузер"),
-    ("zunemusic", "Медиаплеер"),
-    ("zunevideo", "Кино и ТВ"),
-    ("vlc", "VLC"),
-    ("aimp", "AIMP"),
-    ("foobar", "foobar2000"),
-    ("telegram", "Telegram"),
-    ("music.ui", "Apple Music"),
-    ("applemusic", "Apple Music"),
-    ("yandexmusic", "Яндекс Музыка"),
-)
-
-
-def app_label(aumid: Optional[str]) -> str:
-    """AUMID сессии → короткое название приложения для меню."""
-    if not aumid:
-        return "Плеер"
-    low = aumid.lower()
-    # Порядок важен: «yandexmusic» раньше «yandex» (браузер).
-    for needle, label in sorted(_APP_NAMES, key=lambda item: -len(item[0])):
-        if needle in low:
-            return label
-    name = aumid.split("!")[-1]
-    name = name.rsplit("\\", 1)[-1]
-    if name.lower().endswith(".exe"):
-        name = name[:-4]
-    return name[:24] or "Плеер"
-
-
-@dataclass(frozen=True)
-class SessionInfo:
-    """Плеер для меню выбора: ключ, подпись, текущий ли он сейчас."""
-
-    key: str
-    label: str
-    title: str = ""
-    playing: bool = False
-    current: bool = False
-
-
-def session_keys(sessions: Iterable[Any]) -> list[tuple[str, Any]]:
-    """Ключи сессий: AUMID + номер среди сессий того же приложения.
-
-    WinRT на каждый вызов отдаёт новые Python-обёртки, сравнить сессии
-    напрямую нельзя — различаем по приложению и порядку в списке
-    (например, две вкладки Chrome: «Chrome#0» и «Chrome#1»).
-    """
-    seen: dict[str, int] = {}
-    keyed: list[tuple[str, Any]] = []
-    for session in sessions or ():
-        if session is None:
-            continue
-        aumid = _auid(session) or "?"
-        index = seen.get(aumid, 0)
-        seen[aumid] = index + 1
-        keyed.append((f"{aumid}#{index}", session))
-    return keyed
-
-
-def resolve_in_list(session: Any, keyed: list[tuple[str, Any]]) -> Any:
-    """Тот же плеер, но объект из списка (чтобы у него был ключ).
-
-    Если сессий этого приложения несколько — берём ту, у которой то же
-    состояние воспроизведения; иначе первую.
-    """
-    if session is None:
-        return None
-    aumid = _auid(session)
-    same_app = [s for k, s in keyed if _auid(s) == aumid]
-    if not same_app:
-        return session
-    if len(same_app) == 1:
-        return same_app[0]
-    status = session_playback_status(session)
-    for candidate in same_app:
-        if session_playback_status(candidate) == status:
-            return candidate
-    return same_app[0]
-
-
-def pick_session(
-    keyed: list[tuple[str, Any]], current: Any, pinned_key: Optional[str]
-) -> tuple[Any, Optional[str]]:
-    """Какую сессию показывать: (сессия, ключ закреплённого плеера или None).
-
-    Закреплённый пользователем плеер показывается, пока он существует;
-    пропал — закрепление снимается и выбор снова автоматический.
-    """
-    if pinned_key is not None:
-        for key, session in keyed:
-            if key == pinned_key:
-                return session, pinned_key
-        pinned_key = None
-    sessions = [s for _, s in keyed]
-    chosen = choose_session(resolve_in_list(current, keyed), sessions)
-    return chosen, None
-
-
-def key_of(session: Any, keyed: list[tuple[str, Any]]) -> Optional[str]:
-    for key, candidate in keyed:
-        if candidate is session:
-            return key
-    return None
-
-
-async def set_repeat_mode(session: Any, mode: str) -> bool:
-    """Просит плеер сменить режим повтора. True — плеер согласился."""
-    method = getattr(session, REPEAT_METHOD, None)
-    if method is None:
-        raise AttributeError(f"у сессии нет метода {REPEAT_METHOD}")
-    return bool(await _await_if_needed(method(repeat_mode_to_winrt(mode))))
-
-
-async def set_shuffle(session: Any, active: bool) -> bool:
-    """Просит плеер включить/выключить перемешивание. True — плеер согласился."""
-    method = getattr(session, SHUFFLE_METHOD, None)
-    if method is None:
-        raise AttributeError(f"у сессии нет метода {SHUFFLE_METHOD}")
-    return bool(await _await_if_needed(method(bool(active))))
-
-
-def _seconds(value: Any) -> float:
-    """timedelta / WinRT TimeSpan → секунды (0.0, если прочитать нельзя)."""
-    if value is None:
-        return 0.0
-    try:
-        return float(value.total_seconds())
-    except AttributeError:
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return 0.0
-
-
-def parse_timeline(
-    props: Any, playing: bool, now: Optional[datetime] = None
-) -> tuple[float, float]:
-    """(позиция, длительность) в секундах из TimelineProperties.
-
-    Позиция в SMTC — на момент ``last_updated_time``; пока трек играет,
-    добавляем прошедшее с тех пор время. Длительность 0.0 — неизвестна
-    (стримы, плеер не сообщает).
-    """
-    if props is None:
-        return 0.0, 0.0
-    try:
-        start = _seconds(getattr(props, "start_time", None))
-        end = _seconds(getattr(props, "end_time", None))
-        position = _seconds(getattr(props, "position", None)) - start
-        duration = end - start
-        updated = getattr(props, "last_updated_time", None)
-    except Exception:
-        logger.warning("тайминг трека не прочитан", exc_info=True)
-        return 0.0, 0.0
-    if duration <= 0.5:
-        return 0.0, 0.0
-    if playing and isinstance(updated, datetime) and updated.year > 2000:
-        current = now or datetime.now(timezone.utc)
-        if updated.tzinfo is None:
-            current = current.replace(tzinfo=None)
-        elapsed = (current - updated).total_seconds()
-        if 0.0 <= elapsed < 6 * 3600:
-            position += elapsed
-    return max(0.0, min(duration, position)), duration
-
-
-def choose_session(current: Any, sessions: Iterable[Any]) -> Any:
-    """Выбор сессии для отображения.
-
-    Правило: если текущая сессия PLAYING — оставляем её; иначе первая PLAYING
-    из списка; иначе текущая (или None).
-    """
-    if current is not None and is_playing_status(session_playback_status(current)):
-        return current
-    for session in sessions or ():
-        if session is None:
-            continue
-        if session is current:
-            continue
-        if is_playing_status(session_playback_status(session)):
-            logger.info("текущая сессия не PLAYING — выбрана другая PLAYING-сессия")
-            return session
-    return current
-
-
-async def _await_if_needed(result: Any) -> Any:
-    """Await для любых awaitable, включая winrt ``_IAsyncOperation``.
-
-    ВАЖНО: ``asyncio.iscoroutine()`` НЕ распознаёт winrt-операции (они имеют
-    только ``__await__``) — из-за этого наружу утекал сам объект операции,
-    у которого нет ``title``/``thumbnail`` (пустой трек при живой сессии).
-    """
-    if inspect.isawaitable(result):
-        return await result
-    return result
-
-
-async def get_media_properties(session: Any) -> Any:
-    """properties сессии: поддерживает winrt 3.x (async) и старый sync-API."""
-    last_error: Optional[Exception] = None
-    for name in PROPS_METHODS:
-        method = getattr(session, name, None)
-        if method is None:
-            continue
-        try:
-            return await _await_if_needed(method())
-        except Exception as exc:
-            last_error = exc
-            logger.warning("%s завершился ошибкой", name, exc_info=True)
-    if last_error is not None:
-        raise last_error
-    raise AttributeError(
-        "у сессии нет ни одного метода свойств из " + ", ".join(PROPS_METHODS)
-    )
-
-
-async def invoke_command(session: Any, action: str) -> None:
-    """Выполняет команду управления по правильному имени метода winrt 3.x."""
-    name = COMMAND_METHODS.get(action)
-    if name is None:
-        raise ValueError(f"неизвестная команда: {action}")
-    method = getattr(session, name, None)
-    if method is None:
-        raise AttributeError(f"у сессии нет метода {name}")
-    await _await_if_needed(method())
-
-
-def make_solid_png(size: int, rgb: tuple[int, int, int]) -> bytes:
-    """Валидный PNG заданного размера одного цвета (без внешних библиотек)."""
-    size = max(1, int(size))
-    r, g, b = (max(0, min(255, int(c))) for c in rgb)
-
-    def chunk(tag: bytes, payload: bytes) -> bytes:
-        return (
-            struct.pack(">I", len(payload))
-            + tag
-            + payload
-            + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
-        )
-
-    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)  # 8 бит, RGB
-    row = b"\x00" + bytes((r, g, b)) * size  # фильтр 0 + пиксели
-    idat = zlib.compress(row * size, 9)
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", ihdr)
-        + chunk(b"IDAT", idat)
-        + chunk(b"IEND", b"")
-    )
-
-
-# ---------------------------------------------------------------------------
-# MOCK-сессия (чистый Python, без Qt/winrt)
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class MockTrack:
-    title: str
-    artist: str
-    color: tuple[int, int, int]
-    cover_size: int = 96
-
-
-MOCK_TRACKS: tuple[MockTrack, ...] = (
-    MockTrack("Midnight Drive", "Neon Waves", (45, 90, 190)),
-    MockTrack("Северный ветер", "Города Дождя", (180, 60, 60)),
-    MockTrack("Solar Flare", "Analog Dreams", (220, 140, 30)),
-    MockTrack("Тихая гавань", "Море Внутри", (30, 140, 110)),
-)
-
-
-class MockSession:
-    """Имитация SMTC-сессии: ротация треков, play/pause, готовые обложки."""
-
-    def __init__(
-        self,
-        tracks: Optional[Iterable[MockTrack]] = None,
-        index: int = 0,
-        playing: bool = True,
-    ) -> None:
-        self._tracks = tuple(tracks) if tracks else MOCK_TRACKS
-        if not self._tracks:
-            raise ValueError("MockSession: пустой список треков")
-        self._index = int(index) % len(self._tracks)
-        self._playing = bool(playing)
-        self._covers: dict[int, bytes] = {}
-        self._repeat = REPEAT_OFF
-        self._shuffle = False
-        self._rng = random.Random(0)  # детерминированно — удобно в тестах
-        # Позиция трека: накопленное + время с последнего запуска.
-        self._pos_base = 0.0
-        self._pos_since: Optional[float] = time.monotonic() if self._playing else None
-
-    @property
-    def duration(self) -> float:
-        """Длительность mock-трека = период смены, чтобы кольцо «замыкалось»."""
-        return MOCK_INTERVAL
-
-    @property
-    def position(self) -> float:
-        extra = 0.0 if self._pos_since is None else time.monotonic() - self._pos_since
-        return min(self.duration, self._pos_base + extra)
-
-    def _restart_position(self) -> None:
-        self._pos_base = 0.0
-        self._pos_since = time.monotonic() if self._playing else None
-
-    @property
-    def index(self) -> int:
-        return self._index
-
-    @property
-    def playing(self) -> bool:
-        return self._playing
-
-    @property
-    def modes(self) -> PlaybackModes:
-        return PlaybackModes(
-            repeat=self._repeat,
-            shuffle=self._shuffle,
-            repeat_supported=True,
-            shuffle_supported=True,
-            seek_supported=True,
-        )
-
-    def seek(self, position: float) -> None:
-        self._pos_base = max(0.0, min(self.duration, float(position)))
-        self._pos_since = time.monotonic() if self._playing else None
-
-    def set_repeat(self, mode: str) -> None:
-        if mode not in REPEAT_CYCLE:
-            raise ValueError(f"неизвестный режим повтора: {mode}")
-        self._repeat = mode
-
-    def set_shuffle(self, active: bool) -> None:
-        self._shuffle = bool(active)
-
-    def auto_advance(self) -> None:
-        """Трек «доиграл»: повтор одного — тот же; без повтора в конце списка — стоп."""
-        if self._repeat == REPEAT_ONE:
-            self._restart_position()
-            return
-        last = self._index == len(self._tracks) - 1
-        if self._repeat == REPEAT_OFF and last and not self._shuffle:
-            self._playing = False
-            self._pos_base = self.duration
-            self._pos_since = None
-            return
-        self.next()
-
-    @property
-    def track(self) -> TrackInfo:
-        mock = self._tracks[self._index]
-        return TrackInfo(
-            title=mock.title,
-            artist=mock.artist,
-            cover_bytes=self._cover(self._index),
-        )
-
-    def _cover(self, index: int) -> bytes:
-        cached = self._covers.get(index)
-        if cached is None:
-            mock = self._tracks[index]
-            cached = make_solid_png(mock.cover_size, mock.color)
-            self._covers[index] = cached
-        return cached
-
-    def toggle(self) -> bool:
-        now = time.monotonic()
-        if self._playing and self._pos_since is not None:
-            self._pos_base = min(self.duration, self._pos_base + now - self._pos_since)
-            self._pos_since = None
-        elif not self._playing:
-            self._pos_since = now
-        self._playing = not self._playing
-        return self._playing
-
-    def next(self) -> None:
-        self._restart_position()
-        if self._shuffle and len(self._tracks) > 1:
-            choices = [i for i in range(len(self._tracks)) if i != self._index]
-            self._index = self._rng.choice(choices)
-            return
-        self._index = (self._index + 1) % len(self._tracks)
-
-    def previous(self) -> None:
-        self._restart_position()
-        self._index = (self._index - 1) % len(self._tracks)
 
 
 # ---------------------------------------------------------------------------
@@ -753,12 +197,7 @@ class _LoopThread(QThread):
                 logger.info("asyncio-цикл: поток остановлен")
 
 
-# ---------------------------------------------------------------------------
-# Контроллер
-# ---------------------------------------------------------------------------
-
-
-class MediaController(QObject):
+class MediaController(PlayersMixin, CoverMixin, QObject):
     """Мост между SMTC (или MOCK) и UI. Все сигналы — только в GUI-поток."""
 
     #: (title, artist, cover_bytes | None)
@@ -968,7 +407,7 @@ class MediaController(QObject):
         try:
             props = session.get_timeline_properties()
             playing = bool(self._last_playing)
-            self._timeline_start = _seconds(getattr(props, "start_time", None))
+            self._timeline_start = to_seconds(getattr(props, "start_time", None))
         except Exception:
             logger.debug("get_timeline_properties не удался", exc_info=True)
             return
@@ -1020,93 +459,6 @@ class MediaController(QObject):
             logger.warning("подписка на sessions_changed не удалась", exc_info=True)
 
         # Сессия могла существовать ДО запуска — читаем её сразу, не дожидаясь событий.
-        self._apply_sessions(manager)
-
-    def _apply_sessions(self, manager: Any) -> None:
-        """Выбрать сессию для показа (с учётом закреплённого плеера)."""
-        if manager is None:
-            return
-        try:
-            sessions = list(manager.get_sessions())
-        except Exception:
-            logger.exception("get_sessions не удался")
-            sessions = []
-        try:
-            current = manager.get_current_session()
-        except Exception:
-            logger.exception("get_current_session не удался")
-            current = None
-        keyed = session_keys(sessions)
-        chosen, pinned = pick_session(keyed, current, self._pinned_key)
-        if self._pinned_key is not None and pinned is None:
-            logger.info("закреплённый плеер пропал — снова автоматический выбор")
-        self._pinned_key = pinned
-        self._session_key = key_of(chosen, keyed)
-        logger.info(
-            "сессий: %d, current=%s, показываем=%s%s",
-            len(keyed),
-            _auid(current),
-            _auid(chosen),
-            " (закреплён)" if pinned else "",
-        )
-        self._set_session(chosen)
-        self._schedule_publish_sessions()
-
-    def _schedule_publish_sessions(self) -> None:
-        if self._publish_task is not None and not self._publish_task.done():
-            self._publish_task.cancel()
-        self._publish_task = asyncio.ensure_future(self._publish_sessions())
-
-    async def _publish_sessions(self) -> None:
-        """Список плееров для меню. Названия треков читаем, только если
-        плееров больше одного (иначе выбирать не из чего)."""
-        manager = self._manager
-        if manager is None:
-            return
-        try:
-            keyed = session_keys(list(manager.get_sessions()))
-        except Exception:
-            logger.debug("get_sessions для списка плееров", exc_info=True)
-            return
-        infos: list[SessionInfo] = []
-        for key, session in keyed:
-            title = ""
-            if len(keyed) > 1:
-                try:
-                    props = await asyncio.wait_for(get_media_properties(session), 1.0)
-                    title = parse_media_properties(props)[0]
-                except (asyncio.TimeoutError, Exception):  # noqa: BLE001
-                    title = ""
-            infos.append(
-                SessionInfo(
-                    key=key,
-                    label=app_label(_auid(session)),
-                    title=title,
-                    playing=is_playing_status(session_playback_status(session)),
-                    current=key == self._session_key,
-                )
-            )
-        self.sessions_changed.emit(infos, self._pinned_key is not None)
-
-    async def _select_session(self, key: Optional[str]) -> None:
-        self._pinned_key = key
-        self._apply_sessions(self._manager)
-
-    async def _cycle_session(self, step: int) -> None:
-        manager = self._manager
-        if manager is None:
-            return
-        try:
-            keyed = session_keys(list(manager.get_sessions()))
-        except Exception:
-            logger.debug("get_sessions для переключения плеера", exc_info=True)
-            return
-        if len(keyed) < 2:
-            return
-        keys = [k for k, _ in keyed]
-        index = keys.index(self._session_key) if self._session_key in keys else 0
-        self._pinned_key = keys[(index + step) % len(keys)]
-        logger.info("переключение плеера колесом → %d из %d", keys.index(self._pinned_key) + 1, len(keys))
         self._apply_sessions(manager)
 
     async def _seek(self, position: float) -> None:
@@ -1168,7 +520,7 @@ class MediaController(QObject):
             return
         logger.info(
             "подписка на сессию: auid=%s, status=%s",
-            _auid(session),
+            session_aumid(session),
             session_playback_status(session),
         )
         try:
@@ -1188,7 +540,7 @@ class MediaController(QObject):
         session, self._session = self._session, None
         if session is None:
             return
-        logger.info("отписка от сессии: auid=%s", _auid(session))
+        logger.info("отписка от сессии: auid=%s", session_aumid(session))
         if self._mp_token is not None:
             try:
                 session.remove_media_properties_changed(self._mp_token)
@@ -1308,90 +660,88 @@ class MediaController(QObject):
         if not self._refresh_is_current(seq, session):
             return
 
-        title, artist = parse_media_properties(props)
-        key = (title, artist)
-        thumb = has_thumbnail(props)
+        key = parse_media_properties(props)
         new_track = key != self._last_key or force
         logger.debug(
             "refresh: title_len=%d artist_len=%d thumb=%s new_track=%s",
-            len(title),
-            len(artist),
-            thumb,
+            len(key[0]),
+            len(key[1]),
+            has_thumbnail(props),
             new_track,
         )
-
         if new_track:
-            self._cancel_cover_retry()
-            prev_sha = self._last_cover_sha1
-            # Обложку нового трека читаем ВСЕГДА, даже если refresh пришёл от
-            # playback_info_changed (with_cover=False): иначе трек уходил в UI
-            # без обложки, повторы не запускались, и заглушка оставалась
-            # до следующего media_properties_changed (которого может не быть).
-            cover = await self._read_cover_if(props, enabled=True)
-            if not self._refresh_is_current(seq, session):
-                return
-            # Обложка прошлого трека НЕ должна остаться: если её нет —
-            # state сбрасывается, UI по track_changed(None) покажет заглушку.
-            self._last_key = key
-            self._set_cover_state(cover)
-            logger.info(
-                "track_changed: title_len=%d artist_len=%d cover=%s sha1=%s",
-                len(title),
-                len(artist),
-                f"{len(cover)}B" if cover else None,
-                (_sha1(cover) or "")[:8] or None,
-            )
-            self.track_changed.emit(title, artist, cover)
-            # Название в меню «Плеер» тоже поменялось.
-            self._schedule_publish_sessions()
-
-            same_as_prev = (
-                cover is not None
-                and prev_sha is not None
-                and _sha1(cover) == prev_sha
-            )
-            if cover is None or same_as_prev:
-                reason = (
-                    "обложка отсутствует"
-                    if cover is None
-                    else "хеш совпал с обложкой прошлого трека"
-                )
-                logger.info(
-                    "обложка: %s — повторные попытки (%d, паузы %s)",
-                    reason,
-                    len(COVER_RETRY_DELAYS),
-                    COVER_RETRY_DELAYS,
-                )
-                self._start_cover_retry(session, key)
-
+            await self._refresh_new_track(session, props, key, seq)
         elif with_cover:
-            # Тот же трек: на КАЖДОМ media_properties_changed перечитываем
-            # thumbnail и сравниваем хеш — Chrome сначала отдаёт запасную
-            # картинку, настоящую обложку добавляет позже.
-            cover = await self._read_cover_if(props, enabled=True)
-            if not self._refresh_is_current(seq, session):
-                return
-            if cover is None:
-                if self._last_cover_sha1 is None:
-                    logger.info("обложки ещё нет — повторные попытки")
-                    self._start_cover_retry(session, key)
-                else:
-                    logger.debug("thumbnail пока не прочитан")
-            else:
-                sha = _sha1(cover)
-                if sha != self._last_cover_sha1:
-                    logger.info(
-                        "cover_changed: size=%d sha1=%s", len(cover), sha[:8]
-                    )
-                    self._set_cover_state(cover)
-                    self.cover_changed.emit(cover)
-                else:
-                    logger.debug("обложка не изменилась (sha1=%s)", sha[:8])
+            await self._refresh_same_track_cover(session, props, key, seq)
         else:
             logger.debug("без чтения обложки (with_cover=False)")
 
+        # Пока читали обложку, результат тоже мог устареть.
+        if self._refresh_is_current(seq, session):
+            self._refresh_playback(session)
+
+    async def _refresh_new_track(
+        self, session: Any, props: Any, key: tuple[str, str], seq: Optional[int]
+    ) -> None:
+        self._cancel_cover_retry()
+        prev_sha = self._last_cover_sha1
+        # Обложку нового трека читаем ВСЕГДА, даже если refresh пришёл от
+        # playback_info_changed (with_cover=False): иначе трек уходил в UI
+        # без обложки, повторы не запускались, и заглушка оставалась
+        # до следующего media_properties_changed (которого может не быть).
+        cover = await self._read_cover_if(props, enabled=True)
         if not self._refresh_is_current(seq, session):
             return
+        # Обложка прошлого трека НЕ должна остаться: если её нет —
+        # state сбрасывается, UI по track_changed(None) покажет заглушку.
+        self._last_key = key
+        self._set_cover_state(cover)
+        sha = cover_sha1(cover)
+        title, artist = key
+        logger.info(
+            "track_changed: title_len=%d artist_len=%d cover=%s sha1=%s",
+            len(title),
+            len(artist),
+            f"{len(cover)}B" if cover else None,
+            sha[:8] if sha else None,
+        )
+        self.track_changed.emit(title, artist, cover)
+        # Название в меню «Плеер» тоже поменялось.
+        self._schedule_publish_sessions()
+
+        if cover is None:
+            logger.info("обложка отсутствует — повторные попытки")
+            self._start_cover_retry(session, key)
+        elif prev_sha is not None and sha == prev_sha:
+            logger.info("обложка совпала с прошлым треком — повторные попытки")
+            self._start_cover_retry(session, key)
+
+    async def _refresh_same_track_cover(
+        self, session: Any, props: Any, key: tuple[str, str], seq: Optional[int]
+    ) -> None:
+        # Тот же трек: на КАЖДОМ media_properties_changed перечитываем
+        # thumbnail и сравниваем хеш — Chrome сначала отдаёт запасную
+        # картинку, настоящую обложку добавляет позже.
+        cover = await self._read_cover_if(props, enabled=True)
+        if not self._refresh_is_current(seq, session):
+            return
+        if cover is None:
+            if self._last_cover_sha1 is None:
+                logger.info("обложки ещё нет — повторные попытки")
+                self._start_cover_retry(session, key)
+            else:
+                logger.debug("thumbnail пока не прочитан")
+            return
+        sha = cover_sha1(cover)
+        if sha == self._last_cover_sha1:
+            logger.debug("обложка не изменилась (sha1=%s)", sha[:8])
+            return
+        logger.info("cover_changed: size=%d sha1=%s", len(cover), sha[:8])
+        self._set_cover_state(cover)
+        self.cover_changed.emit(cover)
+
+    def _refresh_playback(self, session: Any) -> None:
+        """Play/pause, режимы и позиция — после любого refresh."""
         try:
             playback_info = session.get_playback_info()
             playing = is_playing_status(getattr(playback_info, "playback_status", None))
@@ -1422,149 +772,14 @@ class MediaController(QObject):
         # вернул ту же сессию (тот же AUMID), что только что не прочиталась,
         # переподписка на неё дала бы бесконечный цикл
         # refresh → ошибка → _set_session → refresh … каждые REFRESH_DEBOUNCE.
-        if current is not None and not _same_session(current, self._session):
-            logger.info("сессия сменилась: %s → %s", _auid(self._session), _auid(current))
+        if current is not None and not same_session(current, self._session):
+            logger.info("сессия сменилась: %s → %s", session_aumid(self._session), session_aumid(current))
             self._set_session(current)
             return
         logger.info("сессия недоступна — no_media")
         self._detach_session()
         self._reset_track_state()
         self.no_media.emit()
-
-    # -- чтение обложки ------------------------------------------------------
-
-    async def _read_cover_if(self, props: Any, *, enabled: bool) -> Optional[bytes]:
-        """Одно чтение thumbnail с таймаутом (или None, если чтение не нужно)."""
-        if not enabled:
-            return None
-        try:
-            thumbnail = getattr(props, "thumbnail", None)
-        except Exception:
-            logger.warning("чтение свойства thumbnail", exc_info=True)
-            return None
-        if thumbnail is None:
-            logger.debug("thumbnail отсутствует")
-            return None
-        try:
-            return await asyncio.wait_for(
-                self._read_cover(thumbnail), timeout=COVER_READ_TIMEOUT
-            )
-        except asyncio.TimeoutError:
-            logger.warning(
-                "чтение обложки не уложилось в %.1f с", COVER_READ_TIMEOUT
-            )
-            return None
-        except Exception:
-            logger.warning("чтение обложки завершилось ошибкой", exc_info=True)
-            return None
-
-    def _start_cover_retry(self, session: Any, key: tuple[str, str]) -> None:
-        """Фоновые повторы после смены трека: обложка None или хеш равен
-        обложке прошлого трека (Chrome отдаёт запасную картинку)."""
-        self._cancel_cover_retry()
-        task = asyncio.ensure_future(self._cover_retry_loop(session, key))
-        self._cover_retry_task = task
-        task.add_done_callback(self._task_done_logged)
-
-    def _cancel_cover_retry(self) -> None:
-        """Отмена повторов при смене трека или сессии."""
-        task, self._cover_retry_task = self._cover_retry_task, None
-        if task is not None and not task.done():
-            task.cancel()
-            logger.debug("повторные попытки обложки отменены")
-
-    async def _cover_retry_loop(self, session: Any, key: tuple[str, str]) -> None:
-        total = len(COVER_RETRY_DELAYS)
-        for attempt, delay in enumerate(COVER_RETRY_DELAYS, start=1):
-            await asyncio.sleep(delay)
-            if session is not self._session or key != self._last_key:
-                logger.debug(
-                    "повторы обложки: трек/сессия сменились — стоп (попытка %d)",
-                    attempt,
-                )
-                return
-            try:
-                props = await get_media_properties(session)
-            except Exception:
-                logger.debug(
-                    "повтор %d/%d: свойства не прочитаны", attempt, total,
-                    exc_info=True,
-                )
-                continue
-            cover = await self._read_cover_if(props, enabled=True)
-            if session is not self._session or key != self._last_key:
-                logger.debug("повторы обложки: состояние изменилось — стоп")
-                return
-            if not cover:
-                logger.debug("повтор %d/%d: обложки нет", attempt, total)
-                continue
-            sha = _sha1(cover)
-            if sha == self._last_cover_sha1:
-                logger.debug(
-                    "повтор %d/%d: хеш не изменился (sha1=%s)", attempt, total, sha[:8]
-                )
-                continue
-            logger.info(
-                "обложка обновлена повтором %d/%d: size=%d sha1=%s",
-                attempt,
-                total,
-                len(cover),
-                sha[:8],
-            )
-            self._set_cover_state(cover)
-            self.cover_changed.emit(cover)
-            return
-        logger.info("обложка не обновилась после %d попыток", total)
-
-    def _set_cover_state(self, cover: Optional[bytes]) -> None:
-        """Запоминает последнюю отправленную обложку (байты + sha1)."""
-        self._last_cover = cover
-        self._last_cover_sha1 = _sha1(cover) if cover else None
-        if cover:
-            self._dump_debug_cover(cover)
-
-    def _dump_debug_cover(self, cover: bytes) -> None:
-        """Только в DEBUG-режиме: копия последней обложки для проверки."""
-        if not debug_enabled():
-            return
-        path = default_config_dir() / "debug_cover.bin"
-        try:
-            path.write_bytes(cover)
-            logger.debug("debug_cover.bin сохранён: %d байт → %s", len(cover), path)
-        except OSError:
-            logger.warning("не удалось сохранить %s", path, exc_info=True)
-
-    async def _read_cover(self, thumbnail: Any) -> Optional[bytes]:
-        """thumbnail → open_read_async → DataReader → bytes."""
-        try:
-            from winrt.windows.storage.streams import DataReader  # noqa: PLC0415
-        except Exception:
-            logger.exception("импорт DataReader не удался")
-            return None
-        stream = None
-        reader = None
-        try:
-            stream = await thumbnail.open_read_async()
-            size = int(getattr(stream, "size", 0) or 0)
-            if size <= 0:
-                logger.debug("поток обложки пуст (size=%d)", size)
-                return None
-            reader = DataReader(stream)
-            await reader.load_async(size)
-            buffer = bytearray(size)
-            reader.read_bytes(buffer)
-            return bytes(buffer) or None
-        except Exception:
-            # Сессия/поток могли закрыться во время чтения.
-            logger.warning("чтение потока обложки прервано", exc_info=True)
-            return None
-        finally:
-            for obj in (reader, stream):
-                if obj is not None:
-                    try:
-                        obj.close()
-                    except Exception:
-                        logger.debug("закрытие потока/ридера", exc_info=True)
 
     # -- команды -------------------------------------------------------------
 
@@ -1719,24 +934,3 @@ class MediaController(QObject):
             except Exception:
                 logger.warning("remove_sessions_changed", exc_info=True)
         logger.debug("подписка на менеджер снята")
-
-
-def _auid(session: Any) -> Optional[str]:
-    """source_app_user_model_id сессии для логов (без названий треков)."""
-    if session is None:
-        return None
-    try:
-        return session.source_app_user_model_id
-    except Exception:
-        logger.debug("source_app_user_model_id недоступен", exc_info=True)
-        return None
-
-
-def _same_session(a: Any, b: Any) -> bool:
-    """Одна и та же SMTC-сессия: тот же объект или тот же непустой AUMID."""
-    if a is b:
-        return True
-    if a is None or b is None:
-        return False
-    aumid = _auid(a)
-    return bool(aumid) and aumid == _auid(b)

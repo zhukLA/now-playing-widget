@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 
+import media.cover as cover_mod
 import media_controller as mc
 from media_controller import MediaController
 
@@ -188,7 +189,7 @@ def test_refresh_with_old_session_is_discarded():
 
 
 def test_cover_retry_until_new_cover(monkeypatch):
-    monkeypatch.setattr(mc, "COVER_RETRY_DELAYS", (0.01, 0.01))
+    monkeypatch.setattr(cover_mod, "COVER_RETRY_DELAYS", (0.01, 0.01))
     props_a = FakeProps(title="Track A", artist="Artist", thumbnail=object())
     props_b = FakeProps(title="Track B", artist="Artist", thumbnail=object())
     session = FakeSession(props_a)
@@ -232,7 +233,7 @@ def test_cover_retry_until_new_cover(monkeypatch):
 
 def test_cover_retry_stops_on_track_change(monkeypatch):
     """Повторы отменяются, когда трек сменился ещё до их завершения."""
-    monkeypatch.setattr(mc, "COVER_RETRY_DELAYS", (0.05, 0.05, 0.05))
+    monkeypatch.setattr(cover_mod, "COVER_RETRY_DELAYS", (0.05, 0.05, 0.05))
     props_a = FakeProps(title="A", artist="X", thumbnail=object())
     props_b = FakeProps(title="B", artist="X", thumbnail=object())
     session = FakeSession(props_a)
