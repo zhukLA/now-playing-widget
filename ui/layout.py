@@ -262,6 +262,10 @@ class LayoutMixin:
             )
         return QRect(card.right() - 8 - CLOSE_SIZE, card.top() + 7, CLOSE_SIZE, CLOSE_SIZE)
 
+    def _dock_button_rect(self) -> QRect:
+        """Стрелка «убрать за край» — слева от крестика."""
+        return self._close_rect().translated(-CLOSE_SIZE, 0)
+
     def _volume_icon_rect(self) -> QRect:
         """Значок громкости — внизу, под текстом, по левому краю текста."""
         card = self._card_rect()
@@ -299,7 +303,7 @@ class LayoutMixin:
         return QRect(card.right() - GRIP_SIZE + 1, card.bottom() - GRIP_SIZE + 1, GRIP_SIZE, GRIP_SIZE)
 
     def _extra_rects(self) -> dict[str, QRect]:
-        rects = {"close": self._close_rect()}
+        rects = {"close": self._close_rect(), "dock": self._dock_button_rect()}
         # Без системной громкости значок не показываем и не обрабатываем.
         if not self._mini and self._volume_backend.available:
             rects["volume"] = self._volume_icon_rect()

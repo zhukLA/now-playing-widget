@@ -97,7 +97,7 @@ def test_mini_mode_has_only_three_buttons(make_widget) -> None:
     w.set_display_mode(1.0, True)
     assert w.mini
     assert set(w._button_rects()) == {"prev", "play_pause", "next"}
-    assert w.width() < 160
+    assert w.width() < 170
 
 
 def test_size_is_restored_from_settings(make_widget) -> None:

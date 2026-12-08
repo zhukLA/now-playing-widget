@@ -79,7 +79,7 @@ def test_text_area_uses_card_width(widget) -> None:
     text = widget._text_rect()
     card = widget._card_rect()
     # Справа оставлено место под крестик «закрыть».
-    assert text.right() >= card.right() - 40
+    assert text.right() >= card.right() - 50
     assert text.width() > 200
 
 

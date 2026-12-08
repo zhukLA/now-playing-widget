@@ -18,7 +18,7 @@ from PySide6.QtGui import (
     QPixmap,
 )
 
-from ui.glyphs import close_glyph, glyph_path, ring_geometry, volume_glyph
+from ui.glyphs import chevron_glyph, close_glyph, glyph_path, ring_geometry, volume_glyph
 from ui.imaging import elide, format_time, mix_colors
 from ui.theme import (
     ARTIST_COLOR,
@@ -148,6 +148,8 @@ class PaintingMixin:
                 self._draw_volume(painter)
             if needs(self._close_rect(), 2):
                 self._draw_close(painter)
+            if needs(self._dock_button_rect(), 2):
+                self._draw_dock_button(painter)
             if needs(self._grip_rect(), 2):
                 self._draw_grip(painter)
         finally:
@@ -454,11 +456,22 @@ class PaintingMixin:
     # -- крестик, громкость, ручка размера -----------------------------------
 
     def _draw_close(self, painter: QPainter) -> None:
-        rect = QRectF(self._close_rect())
-        hover = self._hover["close"].value
-        press = self._press["close"].value
         # Всегда чуть виден (полупрозрачный), ярче при наведении на окно/значок.
-        alpha = 0.32 + 0.28 * self._buttons.value + 0.40 * hover
+        alpha = 0.32 + 0.28 * self._buttons.value + 0.40 * self._hover["close"].value
+        self._draw_corner_button(painter, "close", self._close_rect(), close_glyph(), alpha)
+
+    def _draw_dock_button(self, painter: QPainter) -> None:
+        # Виден только при наведении на окно, чтобы не загромождать карточку.
+        alpha = 0.60 * self._buttons.value + 0.40 * self._hover["dock"].value
+        if alpha < 0.01:
+            return
+        glyph = chevron_glyph(self._dock_arrow_right())
+        self._draw_corner_button(painter, "dock", self._dock_button_rect(), glyph, alpha)
+
+    def _draw_corner_button(self, painter: QPainter, name: str, area, glyph, alpha: float) -> None:
+        rect = QRectF(area)
+        hover = self._hover[name].value
+        press = self._press[name].value
         painter.save()
         center = rect.center()
         scale = 1.0 - BUTTON_PRESS_SCALE * press
@@ -468,7 +481,7 @@ class PaintingMixin:
         if hover > 0.01:
             painter.setBrush(QColor(255, 255, 255, int(60 * hover)))
             painter.drawEllipse(QPointF(0, 0), rect.width() / 2, rect.height() / 2)
-        painter.fillPath(close_glyph(), QColor(255, 255, 255, int(255 * min(1.0, alpha))))
+        painter.fillPath(glyph, QColor(255, 255, 255, int(255 * min(1.0, alpha))))
         painter.restore()
 
     def _volume_value(self) -> float:

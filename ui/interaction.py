@@ -51,6 +51,8 @@ class InteractionMixin:
     def _button_tooltip(self, name: str) -> str:
         if name == "close":
             return "Скрыть до следующего воспроизведения"
+        if name == "dock":
+            return "Вернуть на место" if self._dock_state is DockState.PEEK else "Убрать за край"
         if name == "volume":
             if not self._volume_backend.available:
                 return "Громкость недоступна"
@@ -364,7 +366,25 @@ class InteractionMixin:
             return
         super().mouseReleaseEvent(event)
 
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        """Двойной клик по обложке — за край и обратно."""
+        pos = self._to_logical(event.position())
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and not self._mini
+            and self._cover_rect().contains(pos)
+            and not (self._can_seek() and self._ring_fraction_at(pos) is not None)
+        ):
+            self._dragging = False
+            self.toggle_dock()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)  # в остальных местах — обычное нажатие
+
     def _on_button_clicked(self, name: str) -> None:
+        if name == "dock":
+            self.toggle_dock()
+            return
         if name == "close":
             self.dismiss()
             return
@@ -381,7 +401,7 @@ class InteractionMixin:
     # ------------------------------------------------------------------
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
-        """Пробел — плей/пауза, ← → — треки, ↑ ↓ — громкость, Esc — спрятать."""
+        """Пробел — плей/пауза, ← → — треки, ↑ ↓ — громкость, Enter — за край, Esc — спрятать."""
         blocking = (
             Qt.KeyboardModifier.ControlModifier
             | Qt.KeyboardModifier.AltModifier

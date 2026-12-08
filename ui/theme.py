@@ -10,8 +10,8 @@ from settings import MIN_SCALE
 # Геометрия (окно ~360×110 + поле под тень).
 SHADOW_MARGIN = 6
 WINDOW_SIZE = QSize(372, 122)  # карточка 360×110 (максимальный размер)
-#: Мини-режим: карточка 134×44 — только prev / play / next и крестик.
-MINI_SIZE = QSize(146, 56)
+#: Мини-режим: карточка 151×44 — только prev / play / next, стрелка и крестик.
+MINI_SIZE = QSize(163, 56)
 #: Мини-режим включается, когда окно тянут уже меньше этой доли максимума.
 MINI_SWITCH_SCALE = 0.5
 CARD_RADIUS = 14.0
@@ -19,7 +19,7 @@ COVER_MARGIN = 14
 COVER_SIZE = 82
 COVER_RADIUS = 10.0
 TEXT_LEFT = 116  # от левого края карточки
-TEXT_RIGHT_MARGIN = 28  # отступ текста от правого края (там крестик)
+TEXT_RIGHT_MARGIN = 42  # отступ текста от правого края (там крестик и стрелка)
 
 # Кольцо прогресса вокруг обложки.
 RING_MARGIN = 8  # от края карточки до кольца
@@ -101,8 +101,8 @@ DOCK_RETRACT_MS = 2000  # мышь ушла — через столько уез
 BUTTON_NAMES = ("shuffle", "prev", "play_pause", "next", "repeat")
 #: Кнопки, которые есть в мини-режиме.
 MINI_BUTTONS = ("prev", "play_pause", "next")
-#: Остальные «цели» мыши: крестик и значок громкости (не в _button_rects).
-EXTRA_NAMES = ("close", "volume")
+#: Остальные «цели» мыши: крестик, стрелка «за край» и громкость (не в _button_rects).
+EXTRA_NAMES = ("close", "dock", "volume")
 ALL_NAMES = BUTTON_NAMES + EXTRA_NAMES
 REPEAT_LABELS = {"off": "выкл", "all": "все треки", "one": "один трек"}
 
@@ -111,6 +111,8 @@ KEY_BUTTONS = {
     Qt.Key.Key_Space: "play_pause",
     Qt.Key.Key_Left: "prev",
     Qt.Key.Key_Right: "next",
+    Qt.Key.Key_Return: "dock",
+    Qt.Key.Key_Enter: "dock",
 }
 #: Сколько показывать кнопки/громкость после нажатия клавиши, мс.
 KEY_PEEK_MS = 1400

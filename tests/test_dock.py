@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import pytest
-from PySide6.QtCore import QPoint, QPointF, QRect, Qt
-from PySide6.QtGui import QGuiApplication, QMouseEvent
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
+from PySide6.QtGui import QGuiApplication, QKeyEvent, QMouseEvent
 
 from media_controller import make_solid_png
 from settings import PAUSE_ACTIONS, Settings
@@ -311,3 +311,73 @@ def test_play_during_slide_cancels_docking(make_widget, pump) -> None:
     assert pump(lambda: w.pos() == home and w._dock_home is None, timeout=2.0)
     pump(lambda: False, timeout=0.4)
     assert w.isVisible() and not _tab_visible(w)
+
+
+# --- сворачивание вручную ---------------------------------------------------
+
+
+def test_manual_dock_stays_when_music_plays(make_widget) -> None:
+    w = make_widget()
+    w.toggle_dock()
+    assert w.dock_state is DockState.DOCKED
+    assert not w.isVisible() and _tab_visible(w)
+    w.set_playing(False)
+    w.set_playing(True)
+    w.set_track("Next", "Artist", None)
+    assert w.dock_state is DockState.DOCKED and not w.isVisible()
+
+
+def test_toggle_on_peeked_widget_returns_home(make_widget) -> None:
+    w = make_widget()
+    home = w.pos()
+    w.toggle_dock()
+    w._dock_peek()
+    w.toggle_dock()
+    assert w.dock_state is DockState.NORMAL
+    assert w.isVisible() and w.pos() == home and not _tab_visible(w)
+
+
+def test_peeked_manual_dock_still_retracts(make_widget) -> None:
+    w = make_widget()
+    w._mouse_inside = True  # нажали стрелку мышью
+    w.toggle_dock()
+    w._dock_peek()
+    w._on_dock_retract()
+    assert w.dock_state is DockState.DOCKED
+
+
+def test_enter_docks(make_widget) -> None:
+    w = make_widget()
+    w.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier))
+    assert w.dock_state is DockState.DOCKED
+
+
+@pytest.mark.parametrize("mini", [False, True])
+def test_dock_button_does_not_overlap_others(make_widget, mini) -> None:
+    w = make_widget(Settings(mini=mini))
+    button = w._dock_button_rect()
+    others = [*w._button_rects().values(), w._close_rect()]
+    if not mini:
+        others.append(w._title_rect())
+    assert w._card_rect().contains(button)
+    assert not any(button.intersects(rect) for rect in others)
+    assert w._button_at(button.center()) == "dock"
+
+
+def test_double_click_on_cover_docks(make_widget) -> None:
+    w = make_widget()
+    s = w._effective_scale()
+    center = w._cover_rect().center()
+    pos = QPoint(round(center.x() * s), round(center.y() * s))
+    w.mouseDoubleClickEvent(_mouse(QEvent.Type.MouseButtonDblClick, w, pos, w.mapToGlobal(pos)))
+    assert w.dock_state is DockState.DOCKED
+
+
+def test_close_clears_manual_dock(make_widget) -> None:
+    w = make_widget()
+    w.toggle_dock()
+    w._dock_peek()
+    w.dismiss()
+    w.set_playing(False)
+    w.set_playing(True)
+    assert w.dock_state is DockState.NORMAL and w.isVisible()

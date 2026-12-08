@@ -1,4 +1,8 @@
-"""Долгая пауза: виджет уезжает за край экрана, остаётся «язычок».
+"""Виджет уезжает за край экрана, остаётся «язычок».
+
+Два повода: долгая пауза (вернётся сам, когда заиграет) и ручное
+сворачивание (стрелка, двойной клик по обложке, Enter) — тогда остаётся
+за краем, пока пользователь его не вернёт.
 
 Три состояния:
   * NORMAL — виджет на своём месте;
@@ -167,6 +171,8 @@ class DockMixin:
 
     def _init_dock(self) -> None:
         self._dock_state = DockState.NORMAL
+        #: Свёрнут пользователем: воспроизведение его не возвращает.
+        self._dock_manual = False
         #: Настоящая позиция окна, пока оно сдвинуто (None — окно дома).
         self._dock_home: Optional[QPoint] = None
         self._dock_screen: Optional[QScreen] = None
@@ -186,6 +192,16 @@ class DockMixin:
 
     # -- переходы ------------------------------------------------------------
 
+    def toggle_dock(self) -> None:
+        """Убрать за край вручную; выехавший у края — вернуть на место."""
+        if self._dock_state is DockState.PEEK:
+            self._dock_leave()
+            self._sync_pause_timer()
+        elif self._dock_state is DockState.NORMAL and self._should_be_visible():
+            self._dock_manual = True
+            self._set_hover(None)
+            self._dock()
+
     def _dock(self) -> None:
         """NORMAL/PEEK → DOCKED: уехать за край и оставить язычок."""
         if self._dock_home is None:
@@ -195,18 +211,27 @@ class DockMixin:
         self._pause_timer.stop()
         self._dock_retract.stop()
         self._set_volume_open(False)
-        logger.info("UI: долгая пауза — виджет убран за край")
+        logger.info("UI: виджет убран за край (вручную=%s)", self._dock_manual)
         if self._dock_outer:
             self._slide_to(self._dock_hidden_pos(), self._finish_docking)
         else:
             # С обеих сторон мониторы: гаснем на месте, не заезжая на соседний.
+            self._forget_mouse()
             self._apply_visibility()
 
     def _finish_docking(self) -> None:
         if self._dock_state is not DockState.DOCKED:
             return
         self._target_visible = False
+        self._forget_mouse()
         self.hide()  # язычок покажет hideEvent → _sync_dock_tab
+
+    def _forget_mouse(self) -> None:
+        """Виджет уехал из-под курсора: Qt может не прислать leaveEvent."""
+        self._mouse_inside = False
+        self._buttons.set(0.0)
+        self._hover_mix.set(0.0)
+        self._set_cover_hover(False, None)
 
     def _dock_peek(self) -> None:
         """DOCKED → PEEK: выехать у края на высоте язычка."""
@@ -223,7 +248,8 @@ class DockMixin:
         self._dock_retract.start(DOCK_RETRACT_MS)
 
     def _dock_leave(self) -> None:
-        """Музыка заиграла: плавно вернуться домой."""
+        """Плавно вернуться домой (музыка заиграла или вернули вручную)."""
+        self._dock_manual = False
         self._dock_retract.stop()
         self._dock_state = DockState.NORMAL
         self._sync_dock_tab()
@@ -236,6 +262,7 @@ class DockMixin:
 
     def _dock_reset(self) -> None:
         """Мгновенно домой (смена настроек, медиа пропало, показ из трея)."""
+        self._dock_manual = False
         self._dock_retract.stop()
         self._dock_state = DockState.NORMAL
         self._dock_restore()
@@ -246,6 +273,7 @@ class DockMixin:
         if self._dock_home is None:
             return
         self._stop_slide()
+        self._dock_manual = False
         self._dock_home = None
         self._watch_dock_screen(None)
         self._dock_retract.stop()
@@ -286,16 +314,24 @@ class DockMixin:
     # -- геометрия -----------------------------------------------------------
 
     def _pick_dock_edge(self) -> None:
+        screen, self._dock_right, self._dock_outer = self._edge_here()
+        self._watch_dock_screen(screen)
+        self._dock_center_y = self.geometry().center().y()
+
+    def _edge_here(self) -> tuple[QScreen, bool, bool]:
+        """(экран, край правый?, край внешний?) для нынешнего места окна."""
         center = self.geometry().center()
         screen = QGuiApplication.screenAt(center) or QGuiApplication.primaryScreen()
-        self._watch_dock_screen(screen)
         full = screen.geometry()
         left_free = not self._has_neighbour(screen, QPoint(full.left() - 1, center.y()))
         right_free = not self._has_neighbour(screen, QPoint(full.right() + 1, center.y()))
-        self._dock_right, self._dock_outer = choose_edge(
-            full, center.x(), left_free, right_free
-        )
-        self._dock_center_y = center.y()
+        return (screen, *choose_edge(full, center.x(), left_free, right_free))
+
+    def _dock_arrow_right(self) -> bool:
+        """Куда смотрит стрелка: к краю, а у выехавшего виджета — обратно."""
+        if self._dock_state is DockState.PEEK:
+            return not self._dock_right
+        return self._edge_here()[1]
 
     def _dock_area(self) -> QRect:
         screen = self._dock_screen or QGuiApplication.primaryScreen()
@@ -327,7 +363,9 @@ class DockMixin:
             self._dock_state is DockState.DOCKED
             and not self.isVisible()
             and not (self._user_hidden or self._dismissed)
-            and self._has_media
+            # Свёрнутый вручную без плеера: язычок остаётся, если виджет
+            # не настроен прятаться «без медиа».
+            and (self._has_media or (self._dock_manual and not self.settings.hide_when_no_media))
         )
         if not want:
             if self._dock_tab is not None:

@@ -184,6 +184,17 @@ def close_glyph() -> QPainterPath:
     return _stroked(line, 1.5)
 
 
+@lru_cache(maxsize=None)
+def chevron_glyph(right: bool) -> QPainterPath:
+    """Стрелка «‹» или «›»."""
+    d = 3.2 if right else -3.2
+    line = QPainterPath()
+    line.moveTo(-d / 2, -3.4)
+    line.lineTo(d / 2, 0.0)
+    line.lineTo(-d / 2, 3.4)
+    return _stroked(line, 1.5)
+
+
 def ring_path(rect: QRectF, radius: float) -> QPainterPath:
     """Контур скруглённого прямоугольника: старт сверху по центру, по часовой."""
     r = min(radius, rect.width() / 2, rect.height() / 2)

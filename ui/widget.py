@@ -371,11 +371,14 @@ class NowPlayingWidget(
             # Скрыт крестиком или долгой паузой — музыка снова играет:
             # показываемся. Смена трека без паузы сюда не попадает.
             was_hidden = (
-                self._dismissed or self._pause_hidden or self._dock_home is not None
+                self._dismissed
+                or self._pause_hidden
+                or (self._dock_home is not None and not self._dock_manual)
             )
             self._dismissed = False
             self._pause_hidden = False
-            self._dock_leave()
+            if not self._dock_manual:
+                self._dock_leave()
             if was_hidden:
                 self._apply_visibility()
         self._sync_pause_timer()
@@ -516,7 +519,10 @@ class NowPlayingWidget(
         self._title = ""
         self._artist = ""
         self._apply_cover(None)
-        self._dock_reset()  # без медиа язычок не нужен
+        if not self._dock_manual:
+            self._dock_reset()  # без медиа язычок не нужен
+        elif self._dock_state is DockState.PEEK:
+            self._dock()  # свёрнутый вручную так и остаётся за краем
         self.set_playing(False)
         self.set_modes(None)  # нет плеера — нет и режимов
         self.set_timeline(0.0, 0.0)
@@ -543,6 +549,7 @@ class NowPlayingWidget(
         плеере). Полный выход — ПКМ → «Закрыть» или «Выход» в трее.
         """
         self._dismissed = True
+        self._dock_manual = False
         # Совсем, без язычка; домой окно вернётся, когда погаснет (hideEvent).
         self._dock_state = DockState.NORMAL
         self._dock_retract.stop()
