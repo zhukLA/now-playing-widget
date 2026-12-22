@@ -11,8 +11,10 @@ from media.models import is_playing_status, parse_media_properties, session_play
 from media.sessions import (
     SessionInfo,
     app_label,
+    is_ignored,
     key_of,
     pick_session,
+    same_session,
     session_aumid,
     session_keys,
 )
@@ -23,26 +25,63 @@ logger = logging.getLogger("npw.media")
 class PlayersMixin:
     """Какую сессию показывать и список плееров (часть MediaController)."""
 
-    def _apply_sessions(self, manager: Any) -> None:
-        """Выбрать сессию для показа (с учётом закреплённого плеера)."""
-        if manager is None:
-            return
-        try:
-            sessions = list(manager.get_sessions())
-        except Exception:
-            logger.exception("get_sessions не удался")
-            sessions = []
+    def _keyed_sessions(self, manager: Any) -> list[tuple[str, Any]]:
+        """Плееры с ключами — без приложений из списка «не показывать»."""
+        return session_keys(
+            s
+            for s in manager.get_sessions()
+            if not is_ignored(session_aumid(s), self._ignored_apps)
+        )
+
+    def _current_session(self, manager: Any, keyed: list[tuple[str, Any]]) -> Any:
+        """Главная для Windows сессия. Если это приложение из списка «не
+        показывать» — прежний плеер (или первый из оставшихся)."""
         try:
             current = manager.get_current_session()
         except Exception:
             logger.exception("get_current_session не удался")
-            current = None
-        keyed = session_keys(sessions)
+            return None
+        if not is_ignored(session_aumid(current), self._ignored_apps):
+            return current
+        by_key = dict(keyed)
+        first = keyed[0][1] if keyed else None
+        return by_key.get(self._session_key, first)
+
+    def _read_sessions(self, manager: Any) -> tuple[list[tuple[str, Any]], Any]:
+        """(плееры с ключами, главный из них)."""
+        try:
+            keyed = self._keyed_sessions(manager)
+        except Exception:
+            logger.exception("get_sessions не удался")
+            keyed = []
+        return keyed, self._current_session(manager, keyed)
+
+    def _session_alive(self) -> bool:
+        """Показываемый плеер ещё есть у Windows (пусть и не ответил)."""
+        if self._manager is None or self._session is None:
+            return False
+        keyed, current = self._read_sessions(self._manager)
+        if any(key == self._session_key for key, _ in keyed):
+            return True
+        return same_session(current, self._session)
+
+    async def _set_ignored_apps(self, names: tuple[str, ...]) -> None:
+        self._ignored_apps = names
+        self._apply_sessions(self._manager)
+
+    def _apply_sessions(self, manager: Any) -> None:
+        """Выбрать сессию для показа (с учётом закреплённого плеера)."""
+        if manager is None:
+            return
+        keyed, current = self._read_sessions(manager)
         chosen, pinned = pick_session(keyed, current, self._pinned_key)
         if self._pinned_key is not None and pinned is None:
             logger.info("закреплённый плеер пропал — снова автоматический выбор")
         self._pinned_key = pinned
-        self._session_key = key_of(chosen, keyed)
+        key = key_of(chosen, keyed)
+        if key != self._session_key:
+            self._read_failures = 0  # у другого плеера свой счёт сбоев
+        self._session_key = key
         logger.info(
             "сессий: %d, current=%s, показываем=%s%s",
             len(keyed),
@@ -65,7 +104,7 @@ class PlayersMixin:
         if manager is None:
             return
         try:
-            keyed = session_keys(list(manager.get_sessions()))
+            keyed = self._keyed_sessions(manager)
         except Exception:
             logger.debug("get_sessions для списка плееров", exc_info=True)
             return
@@ -98,7 +137,7 @@ class PlayersMixin:
         if manager is None:
             return
         try:
-            keyed = session_keys(list(manager.get_sessions()))
+            keyed = self._keyed_sessions(manager)
         except Exception:
             logger.debug("get_sessions для переключения плеера", exc_info=True)
             return

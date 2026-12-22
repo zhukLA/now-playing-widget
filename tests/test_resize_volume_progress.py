@@ -6,8 +6,9 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QPoint, QPointF, Qt
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, Qt
+from PySide6.QtGui import QMouseEvent, QWheelEvent
+from PySide6.QtWidgets import QMenu
 
 from media_controller import make_solid_png, parse_timeline
 from settings import MIN_SCALE, Settings
@@ -495,3 +496,118 @@ def test_marquee_text_is_rendered_once_per_title(make_widget) -> None:
     first = w._marquee_strip("Long title", 1.0)
     assert w._marquee_strip("Long title", 1.0) is first, "кадры переиспользуют картинку"
     assert w._marquee_strip("Other", 1.0) is not first
+
+
+# --- колесо и громкость, скрытие с зажатой кнопкой, меню ----------------------
+
+
+def _wheel(w, dx: int, dy: int) -> QWheelEvent:
+    pos = w._volume_icon_rect().center()
+    return QWheelEvent(
+        QPointF(pos), QPointF(w.mapToGlobal(pos)), QPoint(0, 0), QPoint(dx, dy),
+        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+        Qt.ScrollPhase.NoScrollPhase, False,
+    )
+
+
+def test_wheel_changes_volume_by_whole_notches(make_widget) -> None:
+    vol = FakeVolume(0.5)
+    w = make_widget(volume=vol)
+    w.wheelEvent(_wheel(w, 0, 120))
+    assert vol.level == pytest.approx(0.55)
+    w.wheelEvent(_wheel(w, 0, -240))
+    assert vol.level == pytest.approx(0.45)
+    # Горизонтальная прокрутка громкость не трогает (раньше убавляла).
+    w.wheelEvent(_wheel(w, 120, 0))
+    assert vol.level == pytest.approx(0.45)
+    # Тачпад: 15 событий по 8 — один щелчок (раньше +75 %).
+    for _ in range(15):
+        w.wheelEvent(_wheel(w, 0, 8))
+    assert vol.level == pytest.approx(0.50)
+    # Разворот начинает счёт заново.
+    w.wheelEvent(_wheel(w, 0, 100))
+    w.wheelEvent(_wheel(w, 0, -100))
+    assert vol.level == pytest.approx(0.50)
+
+
+@pytest.mark.parametrize("what", ["window", "resize", "volume"])
+def test_hiding_with_pressed_button_releases_mouse(make_widget, what) -> None:
+    vol = FakeVolume(0.4)
+    w = make_widget(Settings(snap_to_edges=False), volume=vol)
+    w._mouse_inside = True
+    if what == "resize":
+        pos = w._grip_rect().center()
+    elif what == "volume":
+        w._update_volume_hover(w._volume_icon_rect().center())
+        pos = w._volume_track_rect().center().toPoint()
+    else:
+        pos = QPoint(200, 30)
+    w.mousePressEvent(_event(QMouseEvent.Type.MouseButtonPress, w, pos))
+    assert w._dock_busy()
+    w.hide()
+    w.show()
+    place, size, level = w.pos(), w.size(), vol.level
+    w.mouseMoveEvent(
+        QMouseEvent(
+            QMouseEvent.Type.MouseMove, QPointF(150, 60), QPointF(w.pos() + QPoint(400, 300)),
+            Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+        )
+    )
+    assert (w.pos(), w.size(), vol.level) == (place, size, level)
+    assert not w._dock_busy()
+
+
+def _flush_deleted() -> None:
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def test_context_menus_do_not_pile_up(make_widget, monkeypatch) -> None:
+    import ui.interaction as interaction
+
+    class Menu(QMenu):
+        def exec(self, *_args):
+            return None
+
+    monkeypatch.setattr(interaction, "QMenu", Menu)
+    w = make_widget()
+    for _ in range(5):
+        w.contextMenuEvent(SimpleNamespace(globalPos=lambda: QPoint(0, 0)))
+    _flush_deleted()
+    assert w.findChildren(QMenu) == []
+
+
+def test_settings_dialog_is_deleted_and_ignored_apps_applied(make_widget, monkeypatch) -> None:
+    import main
+    from ui.settings_dialog import SettingsDialog
+
+    w = make_widget()
+    saved, sent = [], []
+    app = SimpleNamespace(
+        settings=w.settings, widget=w, _persist=lambda: saved.append(True),
+        controller=SimpleNamespace(set_ignored_apps=sent.append),
+    )
+    monkeypatch.setattr(SettingsDialog, "exec", lambda self: 0)
+    main.Application._open_settings(app)  # «Отмена» — ничего не меняется
+    assert (saved, sent) == ([], [])
+
+    def accept(self):
+        self._ignored.setText("VLC, Telegram")
+        return 1
+
+    monkeypatch.setattr(SettingsDialog, "exec", accept)
+    main.Application._open_settings(app)
+    assert saved == [True] and sent == [["VLC", "Telegram"]]
+    assert app.settings.ignored_apps == ["VLC", "Telegram"]
+    _flush_deleted()
+    assert w.findChildren(SettingsDialog) == []
+
+
+def test_ctrl_c_timer_only_with_console(qapp, monkeypatch) -> None:
+    import main
+
+    monkeypatch.setattr(main.signal, "signal", lambda *a: None)
+    timer = main._install_sigint(qapp)
+    assert timer is not None and timer.isActive()
+    timer.stop()
+    monkeypatch.setattr(main.sys, "stderr", None)  # pythonw / exe
+    assert main._install_sigint(qapp) is None

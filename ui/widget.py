@@ -195,6 +195,7 @@ class NowPlayingWidget(
         self._ring_hover: Optional[float] = None
         self._ring_pressed = False
         self._wheel_accum = 0
+        self._wheel_zone = ""
         # Громкость
         self._volume_level = 0.5
         self._volume_muted = False
@@ -280,10 +281,6 @@ class NowPlayingWidget(
     # ------------------------------------------------------------------
     # Публичный API (вызывается из main.py)
     # ------------------------------------------------------------------
-
-    @property
-    def animations_enabled(self) -> bool:
-        return self._animations
 
     @property
     def is_shown(self) -> bool:
@@ -700,6 +697,7 @@ class NowPlayingWidget(
     def hideEvent(self, event) -> None:  # noqa: N802
         super().hideEvent(event)
         self._mouse_inside = False
+        self._cancel_mouse()
         if self._dock_state is DockState.NORMAL:
             self._dock_restore()
         self._sync_dock_tab()

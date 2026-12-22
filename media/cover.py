@@ -32,10 +32,8 @@ class CoverMixin:
 
     # -- чтение обложки ------------------------------------------------------
 
-    async def _read_cover_if(self, props: Any, *, enabled: bool) -> Optional[bytes]:
-        """Одно чтение thumbnail с таймаутом (или None, если чтение не нужно)."""
-        if not enabled:
-            return None
+    async def _read_thumbnail(self, props: Any) -> Optional[bytes]:
+        """Одно чтение thumbnail с таймаутом (None — обложки нет)."""
         try:
             thumbnail = getattr(props, "thumbnail", None)
         except Exception:
@@ -90,7 +88,7 @@ class CoverMixin:
                     exc_info=True,
                 )
                 continue
-            cover = await self._read_cover_if(props, enabled=True)
+            cover = await self._read_thumbnail(props)
             if session is not self._session or key != self._last_key:
                 logger.debug("повторы обложки: состояние изменилось — стоп")
                 return

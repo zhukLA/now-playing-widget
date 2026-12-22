@@ -210,6 +210,18 @@ class InteractionMixin:
         self._update_tooltip()
         self.update()
 
+    def _wheel_steps(self, event, zone: str) -> int:
+        """Целые «щелчки» колеса (по 120). Тачпад шлёт много мелких событий —
+        копим; горизонтальная прокрутка (y = 0) шагов не даёт."""
+        dy = event.angleDelta().y()
+        if zone != self._wheel_zone or dy * self._wheel_accum < 0:
+            self._wheel_accum = 0  # другая зона или разворот — счёт заново
+        self._wheel_zone = zone
+        self._wheel_accum += dy
+        steps = int(self._wheel_accum / 120)
+        self._wheel_accum -= steps * 120
+        return steps
+
     def wheelEvent(self, event) -> None:  # noqa: N802
         lpos = self._to_logical(event.position())
         if (
@@ -217,12 +229,10 @@ class InteractionMixin:
             and len(self._sessions) > 1
             and self._ring_rect().contains(QPointF(lpos))
         ):
-            # Колесо по обложке — следующий/предыдущий плеер. Тачпад шлёт
-            # много мелких событий: копим до «щелчка» колеса (120).
-            self._wheel_accum += event.angleDelta().y()
-            if abs(self._wheel_accum) >= 120:
-                self.session_cycle_requested.emit(-1 if self._wheel_accum > 0 else 1)
-                self._wheel_accum = 0
+            # Колесо по обложке — следующий/предыдущий плеер.
+            steps = self._wheel_steps(event, "player")
+            if steps:
+                self.session_cycle_requested.emit(-1 if steps > 0 else 1)
             event.accept()
             return
         if (
@@ -230,10 +240,11 @@ class InteractionMixin:
             and self._volume_backend.available
             and self._volume_hit_area().contains(lpos)
         ):
-            self._refresh_volume()
-            step = VOLUME_STEP if event.angleDelta().y() > 0 else -VOLUME_STEP
-            self._set_volume(self._volume_level + step)
-            self._set_volume_open(True)
+            steps = self._wheel_steps(event, "volume")
+            if steps:
+                self._refresh_volume()
+                self._set_volume(self._volume_level + VOLUME_STEP * steps)
+                self._set_volume_open(True)
             event.accept()
             return
         super().wheelEvent(event)
@@ -259,6 +270,16 @@ class InteractionMixin:
         if self._pressed_button is not None:
             self._press[self._pressed_button].to(0.0, RELEASE_MS, spring)
             self._pressed_button = None
+
+    def _cancel_mouse(self) -> None:
+        """Окно скрылось с зажатой кнопкой мыши: отпускание уже не придёт, и
+        без сброса окно потом ездило бы за курсором."""
+        if self._volume_dragging:
+            self._volume_dragging = False
+            self._set_volume_open(False)
+        self._dragging = self._drag_moved = self._resizing = False
+        self._ring_pressed = False
+        self._release_press()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if self._resizing:
@@ -469,6 +490,8 @@ class InteractionMixin:
         close_action = menu.addAction("Закрыть")
 
         chosen = menu.exec(event.globalPos())
+        # Иначе меню копились бы до выхода; удалится после этого обработчика.
+        menu.deleteLater()
         if chosen in session_actions:
             self.session_selected.emit(session_actions[chosen])
         elif chosen in size_actions:

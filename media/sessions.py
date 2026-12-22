@@ -68,6 +68,14 @@ def app_label(aumid: Optional[str]) -> str:
     return name[:24] or "Плеер"
 
 
+def is_ignored(aumid: Optional[str], names: Iterable[str]) -> bool:
+    """Приложение из списка «не показывать»: по части AUMID или названию из меню."""
+    if not aumid:
+        return False
+    low, label = aumid.casefold(), app_label(aumid).casefold()
+    return any(name.casefold() in low or name.casefold() == label for name in names if name)
+
+
 @dataclass(frozen=True)
 class SessionInfo:
     """Плеер для меню выбора: ключ, подпись, текущий ли он сейчас."""

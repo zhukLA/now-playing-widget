@@ -321,8 +321,10 @@ class FakeManager:
 
 def test_session_gone_same_aumid_does_not_loop(monkeypatch):
     """Раньше: refresh → ошибка → переподписка на «новую» (ту же) сессию →
-    refresh → … бесконечно. Теперь — один переход в no_media."""
+    refresh → … бесконечно. Теперь — ограниченное число повторов и один
+    переход в no_media, подписка на плеер остаётся."""
     monkeypatch.setattr(mc, "REFRESH_DEBOUNCE", 0.01)
+    monkeypatch.setattr(mc, "READ_RETRY_DELAYS", (0.01, 0.01))
     controller = _controller(BrokenSession(FakeProps()))
     controller._manager = FakeManager()
     no_media = _collect(controller.no_media)
@@ -330,12 +332,13 @@ def test_session_gone_same_aumid_does_not_loop(monkeypatch):
     async def main():
         controller._refresh_seq = 1
         await controller._refresh(with_cover=True, seq=1)
-        await asyncio.sleep(0.1)  # дать шанс зациклиться, если баг вернётся
+        await asyncio.sleep(0.4)  # дать шанс зациклиться, если баг вернётся
 
+    session = controller._session
     asyncio.run(main())
-    assert controller._manager.calls == 1
+    assert controller._manager.calls == 2  # по одной проверке на повтор
     assert no_media == [()]
-    assert controller._session is None
+    assert controller._session is session
 
 
 def test_session_gone_switches_to_other_app(monkeypatch):
@@ -345,6 +348,9 @@ def test_session_gone_switches_to_other_app(monkeypatch):
     other.add_playback_info_changed = lambda h: 2
 
     class Manager:
+        def get_sessions(self):
+            return [other]
+
         def get_current_session(self):
             return other
 
@@ -354,7 +360,11 @@ def test_session_gone_switches_to_other_app(monkeypatch):
     monkeypatch.setattr(
         controller, "_schedule_refresh", lambda **kw: scheduled.append(kw["with_cover"])
     )
-    controller._handle_session_gone()
+
+    async def main():
+        controller._handle_session_gone()
+
+    asyncio.run(main())
     assert controller._session is other
     assert scheduled == [True]
 
@@ -377,11 +387,11 @@ def test_debounce_merges_event_burst(monkeypatch):
     controller._read_cover = fake_read
     real_refresh = controller._refresh
 
-    async def counting_refresh(*, with_cover, force=False, seq=None):
+    async def counting_refresh(*, with_cover, seq=None):
         nonlocal calls
         calls += 1
         assert with_cover is True, "пачка событий должна слиться в with_cover=True"
-        return await real_refresh(with_cover=with_cover, force=force, seq=seq)
+        return await real_refresh(with_cover=with_cover, seq=seq)
 
     controller._refresh = counting_refresh
 

@@ -6,6 +6,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 import settings as settings_mod
 from settings import Settings, SettingsStore, set_autostart, is_autostart_enabled
 
@@ -84,6 +86,7 @@ def test_to_dict_shape() -> None:
         "idle_translucent",
         "idle_opacity",
         "ring_from_cover",
+        "ignored_apps",
     }
     json.dumps(d)  # должен быть сериализуем
 
@@ -179,3 +182,57 @@ def test_autostart_value_name_matches_installer() -> None:
         return  # installer.iss ещё может не существовать на ранних шагах
     text = iss.read_text(encoding="utf-8", errors="replace")
     assert settings_mod.AUTOSTART_RUN_VALUE_NAME in text
+
+
+# ---------------------------------------------------------------------------
+# Повреждённый файл настроек
+# ---------------------------------------------------------------------------
+
+
+def _store_with(tmp_path: Path, raw: bytes) -> SettingsStore:
+    store = SettingsStore(tmp_path)
+    store.path.write_bytes(raw)
+    return store
+
+
+def test_load_accepts_bom(tmp_path: Path) -> None:
+    """Блокнот/PowerShell дописывают BOM — раньше все настройки сбрасывались."""
+    store = _store_with(tmp_path, b'\xef\xbb\xbf{"idle_opacity": 30, "x": 5}')
+    s = store.load()
+    assert (s.idle_opacity, s.x) == (30, 5)
+    assert not (tmp_path / "settings.json.bak").exists()
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"note": "Ж"}'.encode("cp1251"),
+        '{"x": 5}'.encode("utf-16"),
+        b'{"x": 5',
+        b"[1, 2]",
+    ],
+)
+def test_broken_file_gives_defaults_and_backup(tmp_path: Path, raw: bytes) -> None:
+    store = _store_with(tmp_path, raw)
+    s = store.load()
+    assert s == Settings()
+    store.save(s)
+    assert (tmp_path / "settings.json.bak").read_bytes() == raw
+
+
+@pytest.mark.parametrize("value", ["Infinity", "-Infinity", "NaN", "99999999999", '"abc"'])
+def test_impossible_position_is_dropped(tmp_path: Path, value: str) -> None:
+    store = _store_with(tmp_path, f'{{"x": {value}, "y": 5}}'.encode())
+    s = store.load()
+    assert (s.x, s.y) == (None, 5)
+
+
+def test_ignored_apps_parse() -> None:
+    assert Settings().ignored_apps == ["WhatsApp", "Telegram"]
+    parse = lambda v: Settings.from_dict({"ignored_apps": v}).ignored_apps  # noqa: E731
+    assert parse([]) == []  # пустой список — показывать всех
+    assert parse([" VLC ", "vlc", "", 5, "AIMP"]) == ["VLC", "AIMP"]
+    assert parse("VLC, AIMP,") == ["VLC", "AIMP"]
+    assert parse(7) == ["WhatsApp", "Telegram"]
+    s = Settings(ignored_apps=["VLC"])
+    assert Settings.from_dict(s.to_dict()) == s

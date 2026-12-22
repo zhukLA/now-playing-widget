@@ -13,13 +13,14 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QSlider,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
-from settings import MIN_SCALE, PAUSE_DOCK, PAUSE_HIDE, PAUSE_NONE, Settings
+from settings import MIN_SCALE, PAUSE_DOCK, PAUSE_HIDE, PAUSE_NONE, Settings, parse_app_names
 
 
 def _row(*widgets: QWidget) -> QWidget:
@@ -67,6 +68,12 @@ class SettingsDialog(QDialog):
             "Между треками плеер на миг сообщает «нет медиа». "
             "Столько виджет ждёт, прежде чем спрятаться или показать заглушку."
         )
+        self._ignored = QLineEdit(self)
+        self._ignored.setPlaceholderText("например: WhatsApp, Telegram")
+        self._ignored.setToolTip(
+            "Названия приложений через запятую — как в меню «Плеер». "
+            "Их звук виджет не показывает."
+        )
 
         behaviour = QGroupBox("Поведение", self)
         b = QVBoxLayout(behaviour)
@@ -77,6 +84,8 @@ class SettingsDialog(QDialog):
             _row(QLabel("На паузе:"), self._pause_action, QLabel("через"), self._pause_delay)
         )
         b.addWidget(_row(QLabel("Задержка «нет медиа» между треками:"), self._no_media_delay))
+        b.addWidget(QLabel("Не показывать приложения:"))
+        b.addWidget(self._ignored)
 
         # --- Вид ---
         self._scale = QSlider(Qt.Orientation.Horizontal, self)
@@ -131,6 +140,7 @@ class SettingsDialog(QDialog):
         self._pause_delay.setValue(s.pause_delay)
         self._pause_delay.setEnabled(s.pause_action != PAUSE_NONE)
         self._no_media_delay.setValue(s.no_media_delay)
+        self._ignored.setText(", ".join(s.ignored_apps))
         self._scale.setValue(round(s.scale * 100))
         self._scale_label.setText(f"{self._scale.value()}%")
         self._mini.setChecked(s.mini)
@@ -151,6 +161,7 @@ class SettingsDialog(QDialog):
         s.pause_action = self._pause_action.currentData()
         s.pause_delay = self._pause_delay.value()
         s.no_media_delay = round(self._no_media_delay.value(), 1)
+        s.ignored_apps = parse_app_names(self._ignored.text())
         s.mini = self._mini.isChecked()
         # Масштаб, заданный мышью (например 0.677), не округляем, если
         # ползунок не трогали.

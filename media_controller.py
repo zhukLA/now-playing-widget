@@ -35,7 +35,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from PySide6.QtCore import QObject, QThread, Signal
 
@@ -84,7 +84,6 @@ from media.models import (
 from media.players import PlayersMixin
 from media.sessions import (
     session_aumid,
-    same_session,
     SessionInfo,
     app_label,
     choose_session,
@@ -151,6 +150,9 @@ REFRESH_DEBOUNCE = 0.15  # сек
 #: Как часто перечитывать позицию трека у плеера, сек (между опросами
 #: виджет сам двигает кольцо прогресса по своим часам).
 TIMELINE_POLL = 2.0
+#: Плеер не ответил, но никуда не делся (Windows: «Устройство не готово») —
+#: перечитываем через эти паузы, прежде чем признать «нет медиа».
+READ_RETRY_DELAYS = (0.5, 1.0, 2.0)  # сек
 
 
 # ---------------------------------------------------------------------------
@@ -220,6 +222,7 @@ class MediaController(PlayersMixin, CoverMixin, QObject):
         self,
         *,
         mock: Optional[bool] = None,
+        ignored_apps: Iterable[str] = (),
         parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent)
@@ -245,7 +248,9 @@ class MediaController(PlayersMixin, CoverMixin, QObject):
         self._refresh_task: Optional[asyncio.Task] = None
         self._debounce_task: Optional[asyncio.Task] = None
         self._pending_cover = False
-        self._pending_force = False
+        # Сбои чтения подряд и отложенная повторная попытка.
+        self._read_failures = 0
+        self._read_retry_task: Optional[asyncio.Task] = None
 
         # Фоновые повторные попытки чтения обложки после смены трека.
         self._cover_retry_task: Optional[asyncio.Task] = None
@@ -256,6 +261,8 @@ class MediaController(PlayersMixin, CoverMixin, QObject):
         # Несколько плееров: закреплённый пользователем и ключ текущего.
         self._pinned_key: Optional[str] = None
         self._session_key: Optional[str] = None
+        # Приложения, плееры которых не показываем.
+        self._ignored_apps = tuple(ignored_apps)
         self._sessions_handler: Any = None
         self._sessions_token: Any = None
         self._publish_task: Optional[asyncio.Task] = None
@@ -318,8 +325,8 @@ class MediaController(PlayersMixin, CoverMixin, QObject):
         self._refresh_task = None
         self._debounce_task = None
         self._cover_retry_task = None
+        self._read_retry_task = None
         self._pending_cover = False
-        self._pending_force = False
         logger.info("MediaController остановлен")
 
     # -- команды из GUI ------------------------------------------------------
@@ -358,6 +365,11 @@ class MediaController(PlayersMixin, CoverMixin, QObject):
     def cycle_session(self, step: int) -> None:
         """Следующий/предыдущий плеер (колесо мыши по обложке)."""
         self._submit(self._cycle_session(int(step)))
+
+    def set_ignored_apps(self, names: Iterable[str]) -> None:
+        """Сменился список приложений, плееры которых не показываем."""
+        logger.info("команда: список «не показывать» изменён")
+        self._submit(self._set_ignored_apps(tuple(names)))
 
     # -- внутреннее: поток/цикл ---------------------------------------------
 
@@ -486,22 +498,22 @@ class MediaController(PlayersMixin, CoverMixin, QObject):
     # -- колбэки WinRT (чужие потоки!) ---------------------------------------
 
     def _on_current_session_changed(self, sender: Any, args: Any) -> None:
-        logger.info("событие: current_session_changed")
+        logger.debug("событие: current_session_changed")
         self._call_in_loop(lambda: self._apply_sessions(sender))
 
     def _on_sessions_changed(self, sender: Any, args: Any) -> None:
         # Плеер появился или закрылся: выбор мог измениться, список — точно.
-        logger.info("событие: sessions_changed")
+        logger.debug("событие: sessions_changed")
         self._call_in_loop(lambda: self._apply_sessions(sender))
 
     def _on_media_properties_changed(self, sender: Any, args: Any) -> None:
         # Свойства изменились: трек мог смениться, обложка может быть ещё не готова.
-        logger.info("событие: media_properties_changed")
+        logger.debug("событие: media_properties_changed")
         self._call_in_loop(lambda: self._schedule_refresh(with_cover=True))
 
     def _on_playback_info_changed(self, sender: Any, args: Any) -> None:
         # Сменилось состояние play/pause — обложку перечитывать не нужно.
-        logger.info("событие: playback_info_changed")
+        logger.debug("событие: playback_info_changed")
         self._call_in_loop(lambda: self._schedule_refresh(with_cover=False))
 
     # -- работа с сессией (в своём цикле) ------------------------------------
@@ -512,6 +524,7 @@ class MediaController(PlayersMixin, CoverMixin, QObject):
             return
         self._detach_session()
         self._cancel_cover_retry()  # попытки обложки старой сессии не нужны
+        self._cancel_read_retry()
         self._session = session
         if session is None:
             logger.info("сессии нет — no_media")
@@ -575,11 +588,10 @@ class MediaController(PlayersMixin, CoverMixin, QObject):
             )
             self.modes_changed.emit(modes)
 
-    def _schedule_refresh(self, *, with_cover: bool, force: bool = False) -> None:
+    def _schedule_refresh(self, *, with_cover: bool) -> None:
         """Планирует refresh с дебаунсом: пачка событий в пределах
         REFRESH_DEBOUNCE превращается в ОДИН refresh по свежайшим свойствам."""
         self._pending_cover = self._pending_cover or with_cover
-        self._pending_force = self._pending_force or force
         if self._debounce_task is not None and not self._debounce_task.done():
             logger.debug("refresh уже запланирован — событие слито в него")
             return
@@ -588,9 +600,7 @@ class MediaController(PlayersMixin, CoverMixin, QObject):
     async def _debounced_refresh(self) -> None:
         await asyncio.sleep(REFRESH_DEBOUNCE)
         with_cover = self._pending_cover
-        force = self._pending_force
         self._pending_cover = False
-        self._pending_force = False
 
         # Счётчик поколений: устаревший refresh не сможет ничего эмитнуть.
         self._refresh_seq += 1
@@ -602,9 +612,7 @@ class MediaController(PlayersMixin, CoverMixin, QObject):
             previous.cancel()
             logger.info("refresh: предыдущая незавершённая задача отменена")
 
-        task = asyncio.ensure_future(
-            self._refresh(with_cover=with_cover, force=force, seq=seq)
-        )
+        task = asyncio.ensure_future(self._refresh(with_cover=with_cover, seq=seq))
         self._refresh_task = task
         task.add_done_callback(self._task_done_logged)
 
@@ -636,7 +644,6 @@ class MediaController(PlayersMixin, CoverMixin, QObject):
         self,
         *,
         with_cover: bool,
-        force: bool = False,
         seq: Optional[int] = None,
     ) -> None:
         session = self._session
@@ -647,21 +654,25 @@ class MediaController(PlayersMixin, CoverMixin, QObject):
         try:
             props = await get_media_properties(session)
         except Exception:
+            # Пока читали, могли переключиться на другой плеер: ошибка прежнего
+            # не должна отключать новый.
+            if not self._refresh_is_current(seq, session):
+                return
             # Сессия закрылась во время чтения (или API неожиданного вида).
             logger.warning("свойства не прочитаны — проверяем сессию", exc_info=True)
             self._handle_session_gone()
+            return
+        # Пока читали свойства, мог запуститься более свежий refresh.
+        if not self._refresh_is_current(seq, session):
             return
         if props is None:
             logger.info("props is None — no_media")
             self._reset_track_state()
             self.no_media.emit()
             return
-        # Пока читали свойства, мог запуститься более свежий refresh.
-        if not self._refresh_is_current(seq, session):
-            return
 
         key = parse_media_properties(props)
-        new_track = key != self._last_key or force
+        new_track = key != self._last_key
         logger.debug(
             "refresh: title_len=%d artist_len=%d thumb=%s new_track=%s",
             len(key[0]),
@@ -689,7 +700,7 @@ class MediaController(PlayersMixin, CoverMixin, QObject):
         # playback_info_changed (with_cover=False): иначе трек уходил в UI
         # без обложки, повторы не запускались, и заглушка оставалась
         # до следующего media_properties_changed (которого может не быть).
-        cover = await self._read_cover_if(props, enabled=True)
+        cover = await self._read_thumbnail(props)
         if not self._refresh_is_current(seq, session):
             return
         # Обложка прошлого трека НЕ должна остаться: если её нет —
@@ -722,7 +733,7 @@ class MediaController(PlayersMixin, CoverMixin, QObject):
         # Тот же трек: на КАЖДОМ media_properties_changed перечитываем
         # thumbnail и сравниваем хеш — Chrome сначала отдаёт запасную
         # картинку, настоящую обложку добавляет позже.
-        cover = await self._read_cover_if(props, enabled=True)
+        cover = await self._read_thumbnail(props)
         if not self._refresh_is_current(seq, session):
             return
         if cover is None:
@@ -749,6 +760,9 @@ class MediaController(PlayersMixin, CoverMixin, QObject):
             logger.warning("get_playback_info", exc_info=True)
             self._handle_session_gone()
             return
+        # Плеер прочитан целиком — прошлые сбои не в счёт.
+        self._read_failures = 0
+        self._cancel_read_retry()
         if playing != self._last_playing:
             self._last_playing = playing
             logger.info("playback_state_changed: %s", playing)
@@ -759,27 +773,40 @@ class MediaController(PlayersMixin, CoverMixin, QObject):
         self._emit_timeline()
 
     def _handle_session_gone(self) -> None:
-        """Сессия могла закрыться: уточняем у менеджера либо переходим в no_media."""
-        current: Any = None
-        if self._manager is not None:
-            try:
-                current = self._manager.get_current_session()
-            except Exception:
-                logger.warning("get_current_session при проверке сессии", exc_info=True)
-                current = None
-        # ВАЖНО: winrt на каждый get_current_session() отдаёт НОВУЮ
-        # Python-обёртку, поэтому проверки ``is`` недостаточно. Если менеджер
-        # вернул ту же сессию (тот же AUMID), что только что не прочиталась,
-        # переподписка на неё дала бы бесконечный цикл
-        # refresh → ошибка → _set_session → refresh … каждые REFRESH_DEBOUNCE.
-        if current is not None and not same_session(current, self._session):
-            logger.info("сессия сменилась: %s → %s", session_aumid(self._session), session_aumid(current))
-            self._set_session(current)
+        """Плеер не прочитался: закрылся, сменился или временно не ответил.
+
+        Живой плеер перечитываем через READ_RETRY_DELAYS, не отписываясь:
+        раньше один сбой Windows прятал виджет при играющей музыке, и помогал
+        только перезапуск. Счёт сбоев общий, поэтому бесконечного цикла
+        refresh → ошибка → refresh не бывает.
+        """
+        if self._read_retry_task is not None and not self._read_retry_task.done():
+            return  # повтор уже назначен
+        if self._read_failures >= len(READ_RETRY_DELAYS):
+            # Подписка остаётся: оживёт плеер — придёт событие, и он вернётся.
+            logger.info("плеер не отвечает после повторов — no_media")
+            self._reset_track_state()
+            self.no_media.emit()
             return
-        logger.info("сессия недоступна — no_media")
-        self._detach_session()
-        self._reset_track_state()
-        self.no_media.emit()
+        delay = READ_RETRY_DELAYS[self._read_failures]
+        self._read_failures += 1
+        if self._session_alive():
+            logger.info("плеер не ответил — повтор %d через %.1f с", self._read_failures, delay)
+            self._read_retry_task = asyncio.ensure_future(self._retry_read(delay))
+        elif self._manager is not None:
+            logger.info("плеер закрылся — выбираем другой")
+            self._apply_sessions(self._manager)
+        else:
+            self._set_session(None)
+
+    async def _retry_read(self, delay: float) -> None:
+        await asyncio.sleep(delay)
+        self._schedule_refresh(with_cover=True)
+
+    def _cancel_read_retry(self) -> None:
+        task, self._read_retry_task = self._read_retry_task, None
+        if task is not None and not task.done():
+            task.cancel()
 
     # -- команды -------------------------------------------------------------
 
@@ -893,6 +920,7 @@ class MediaController(PlayersMixin, CoverMixin, QObject):
                 self._refresh_task,
                 self._debounce_task,
                 self._cover_retry_task,
+                self._read_retry_task,
                 self._timeline_task,
                 self._publish_task,
             )
@@ -905,10 +933,10 @@ class MediaController(PlayersMixin, CoverMixin, QObject):
         self._refresh_task = None
         self._debounce_task = None
         self._cover_retry_task = None
+        self._read_retry_task = None
         self._timeline_task = None
         self._publish_task = None
         self._pending_cover = False
-        self._pending_force = False
         if not self._mock:
             self._detach_session()
             self._detach_manager()

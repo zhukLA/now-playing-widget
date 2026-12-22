@@ -11,7 +11,7 @@ import json
 import logging
 import os
 import sys
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +66,30 @@ PAUSE_HIDE = "hide"
 PAUSE_DOCK = "dock"
 PAUSE_ACTIONS = (PAUSE_NONE, PAUSE_HIDE, PAUSE_DOCK)
 
+#: Координаты окна дальше этого — мусор в файле, а не монитор.
+MAX_COORDINATE = 100_000
+
+#: Приложения, которые виджет не показывает (голосовые сообщения и т. п.).
+DEFAULT_IGNORED_APPS = ("WhatsApp", "Telegram")
+
+
+def parse_app_names(value: Any) -> list[str]:
+    """Список названий из JSON или строка «a, b» из окна настроек — без повторов."""
+    parts = value.split(",") if isinstance(value, str) else value
+    names: dict[str, str] = {}
+    for part in parts:
+        if isinstance(part, str) and part.strip():
+            names.setdefault(part.strip().casefold(), part.strip())
+    return list(names.values())
+
+
+def _coordinate(value: Any) -> int | None:
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if abs(number) <= MAX_COORDINATE else None
+
 
 @dataclass
 class Settings:
@@ -90,6 +114,8 @@ class Settings:
     idle_opacity: int = 60
     #: Цвет кольца прогресса берётся из обложки.
     ring_from_cover: bool = True
+    #: Плееры этих приложений не показываются (часть названия, без учёта регистра).
+    ignored_apps: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORED_APPS))
 
     @classmethod
     def from_dict(cls, data: Any) -> "Settings":
@@ -115,13 +141,10 @@ class Settings:
                 if value in PAUSE_ACTIONS:
                     values[key] = value
             elif key in ("x", "y"):
-                if value is None:
-                    values[key] = None
-                else:
-                    try:
-                        values[key] = int(value)
-                    except (TypeError, ValueError):
-                        values[key] = None
+                values[key] = _coordinate(value)
+            elif key == "ignored_apps":
+                if isinstance(value, (list, str)):
+                    values[key] = parse_app_names(value)
         return cls(**values)
 
     def to_dict(self) -> dict[str, Any]:
@@ -150,7 +173,7 @@ class SettingsStore:
 
     def load(self) -> Settings:
         try:
-            raw = self.path.read_text(encoding="utf-8")
+            raw = self.path.read_bytes()
         except FileNotFoundError:
             logger.debug("файла настроек ещё нет: %s", self.path)
             return Settings()
@@ -158,14 +181,27 @@ class SettingsStore:
             logger.warning("не удалось прочитать настройки: %s", self.path, exc_info=True)
             return Settings()
         try:
-            data = json.loads(raw)
-        except json.JSONDecodeError:
+            # utf-8-sig: Блокнот и PowerShell могут дописать в начало файла BOM.
+            data = json.loads(raw.decode("utf-8-sig"))
+            if not isinstance(data, dict):
+                raise ValueError("ожидался JSON-объект")
+        except (ValueError, RecursionError):  # не UTF-8, битый JSON или не объект
             logger.warning(
-                "битый JSON настроек (%s) — значения по умолчанию", self.path,
+                "битый файл настроек (%s) — значения по умолчанию", self.path,
                 exc_info=True,
             )
+            self._backup(raw)
             return Settings()
         return Settings.from_dict(data)
+
+    def _backup(self, raw: bytes) -> None:
+        """Копия битого файла рядом: следующее сохранение его перезапишет."""
+        backup = self.path.with_suffix(".json.bak")
+        try:
+            backup.write_bytes(raw)
+            logger.info("битый файл настроек сохранён: %s", backup)
+        except OSError:
+            logger.warning("не удалось сохранить копию настроек: %s", backup, exc_info=True)
 
     def save(self, settings: Settings) -> None:
         try:

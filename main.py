@@ -68,7 +68,7 @@ class Application(QObject):
             app.setWindowIcon(self.icon)
 
         self.widget = NowPlayingWidget(self.settings)
-        self.controller = MediaController()
+        self.controller = MediaController(ignored_apps=self.settings.ignored_apps)
         if self.controller.mock:
             self.widget.setWindowTitle("Now Playing (MOCK)")
 
@@ -212,25 +212,27 @@ class Application(QObject):
 
     def _open_settings(self) -> None:
         dialog = SettingsDialog(self.settings, self.widget)
-        if dialog.exec():
-            new_settings = dialog.result_settings
-            autostart_changed = (
-                new_settings.autostart_enabled != self.settings.autostart_enabled
-            )
-            self.settings = new_settings
-            self._persist()
-            if autostart_changed:
-                set_autostart(self.settings.autostart_enabled)
-            # Видимость («прятать без медиа») виджет пересчитывает сам.
-            self.widget.set_settings(self.settings)
+        accepted = dialog.exec()
+        # Иначе окна копились бы до выхода; удалится после этого обработчика.
+        dialog.deleteLater()
+        if not accepted:
+            return
+        new_settings = dialog.result_settings
+        old, self.settings = self.settings, new_settings
+        self._persist()
+        if new_settings.autostart_enabled != old.autostart_enabled:
+            set_autostart(new_settings.autostart_enabled)
+        if new_settings.ignored_apps != old.ignored_apps:
+            self.controller.set_ignored_apps(new_settings.ignored_apps)
+        # Видимость («прятать без медиа») виджет пересчитывает сам.
+        self.widget.set_settings(new_settings)
 
     # ------------------------------------------------------------------
     # Завершение
     # ------------------------------------------------------------------
 
     def _shutdown(self) -> None:
-        self.widget.save_position()
-        self._persist()
+        self.widget.save_position()  # остальное сохраняется сразу при изменении
         self.controller.shutdown()
         if self._server is not None:
             self._server.close()
@@ -325,6 +327,22 @@ def _on_new_connection(server: QLocalServer, on_show: Callable[[], None]) -> Non
             handle()
 
 
+def _install_sigint(app: QApplication) -> Optional[QTimer]:
+    """Ctrl+C в консоли (dev-режим). Без консоли (pythonw, exe) не нужен.
+
+    Python обрабатывает сигналы только между своими инструкциями, а цикл Qt
+    крутится в C++ — периодический пустой таймер даёт интерпретатору шанс
+    вызвать обработчик. Таймер живёт, пока на него есть ссылка.
+    """
+    if sys.stderr is None:
+        return None
+    signal.signal(signal.SIGINT, lambda *_: app.quit())
+    timer = QTimer()
+    timer.timeout.connect(lambda: None)
+    timer.start(250)
+    return timer
+
+
 def main() -> int:
     log_file = setup_logging()
     install_excepthook()
@@ -355,16 +373,8 @@ def main() -> int:
 
     if is_mock_mode():
         logger.info("MOCK-режим активен (NOW_PLAYING_MOCK=1)")
-        print("[NowPlayingWidget] MOCK-режим активен (NOW_PLAYING_MOCK=1)")
 
-    # Ctrl+C в консоли (dev-режим): Python обрабатывает сигналы только между
-    # своими инструкциями, а цикл Qt крутится в C++ — периодический пустой
-    # таймер даёт интерпретатору шанс вызвать обработчик.
-    signal.signal(signal.SIGINT, lambda *_: app.quit())
-    sigint_timer = QTimer()
-    sigint_timer.timeout.connect(lambda: None)
-    sigint_timer.start(250)
-
+    _sigint_timer = _install_sigint(app)
     code = app.exec()
     logger.info("=== приложение завершено, код=%s ===", code)
     return code

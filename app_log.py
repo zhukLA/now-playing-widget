@@ -12,7 +12,6 @@ import sys
 import threading
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Optional
 
 from settings import default_config_dir
 
@@ -23,37 +22,20 @@ BACKUP_COUNT = 3
 
 _LOG_FORMAT = "%(asctime)s %(levelname)-7s [%(threadName)s] %(name)s: %(message)s"
 
-_configured = False
 
-
-def debug_enabled(env: Optional[dict] = None) -> bool:
+def debug_enabled() -> bool:
     """True, если включён DEBUG-режим (NOW_PLAYING_DEBUG=1)."""
-    source = os.environ if env is None else env
-    raw = str(source.get(DEBUG_ENV_VAR, "")).strip().lower()
+    raw = os.environ.get(DEBUG_ENV_VAR, "").strip().lower()
     return raw not in ("", "0", "false", "no", "off")
 
 
-def log_path(config_dir: Optional[Path] = None) -> Path:
-    base = Path(config_dir) if config_dir is not None else default_config_dir()
-    return base / LOG_FILE_NAME
-
-
-def setup_logging(
-    config_dir: Optional[Path] = None,
-    *,
-    env: Optional[dict] = None,
-    force: bool = False,
-) -> Path:
+def setup_logging() -> Path:
     """Создаёт файловый обработчик с ротацией. Возвращает путь к логу."""
-    global _configured
-    path = log_path(config_dir)
-    level = logging.DEBUG if debug_enabled(env) else logging.INFO
+    path = default_config_dir() / LOG_FILE_NAME
+    level = logging.DEBUG if debug_enabled() else logging.INFO
 
     root = logging.getLogger()
     root.setLevel(level)
-
-    if _configured and not force:
-        return path
 
     has_file_handler = any(
         isinstance(h, RotatingFileHandler) for h in root.handlers
@@ -73,8 +55,6 @@ def setup_logging(
         except OSError:
             # Нет доступа к каталогу — приложение работает без файла лога.
             root.warning("не удалось открыть файл лога: %s", path, exc_info=True)
-
-    _configured = True
     return path
 
 
