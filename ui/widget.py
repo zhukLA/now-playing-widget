@@ -66,6 +66,7 @@ from ui.theme import (
     WINDOW_FADE_OUT_MS,
     WINDOW_SIZE,
 )
+from ui.winstate import restore_later_if_minimized
 
 logger = logging.getLogger("npw.ui")
 
@@ -687,6 +688,10 @@ class NowPlayingWidget(
             self._background = blur_pixmap(self._cover, self._logical_size())
             self._bg_size = self._logical_size()
         self._restart_marquee()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        restore_later_if_minimized(self, event)
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)

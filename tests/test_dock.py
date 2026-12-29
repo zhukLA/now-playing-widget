@@ -381,3 +381,21 @@ def test_close_clears_manual_dock(make_widget) -> None:
     w.set_playing(False)
     w.set_playing(True)
     assert w.dock_state is DockState.NORMAL and w.isVisible()
+
+
+@pytest.mark.parametrize("docked", [False, True], ids=["widget", "tab"])
+def test_minimized_window_comes_back(make_widget, qapp, monkeypatch, docked) -> None:
+    """Другая программа свернула окно: без возврата остаётся огрызок на экране."""
+    from PySide6.QtTest import QTest
+
+    from ui import winstate
+
+    monkeypatch.setattr(winstate, "RESTORE_DELAY_MS", 0)
+    w = make_widget()
+    if docked:
+        _pause_long(w)
+    window = w._dock_tab if docked else w
+    window.setWindowState(Qt.WindowState.WindowMinimized)
+    assert window.isMinimized()
+    QTest.qWait(50)
+    assert window.isVisible() and not window.isMinimized()

@@ -35,6 +35,7 @@ from ui.theme import (
     TAB_RADIUS,
     TAB_WIDTH,
 )
+from ui.winstate import restore_later_if_minimized
 
 logger = logging.getLogger("npw.ui")
 
@@ -121,6 +122,10 @@ class DockTab(QWidget):
         color.setAlpha(255 if self._hovered else TAB_IDLE_ALPHA)
         painter.fillPath(path, color)
         painter.end()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        restore_later_if_minimized(self, event)
 
     def enterEvent(self, event) -> None:  # noqa: N802
         self._hovered = True
