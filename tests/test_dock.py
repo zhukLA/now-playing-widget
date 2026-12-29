@@ -399,3 +399,13 @@ def test_minimized_window_comes_back(make_widget, qapp, monkeypatch, docked) -> 
     assert window.isMinimized()
     QTest.qWait(50)
     assert window.isVisible() and not window.isMinimized()
+
+
+def test_tab_color_follows_late_cover(make_widget) -> None:
+    """Обложка пришла отдельно, после трека, — язычок берёт её цвет."""
+    w = make_widget()
+    w.toggle_dock()
+    w.set_track("Next", "Artist", None)
+    w.set_cover(make_solid_png(64, (220, 40, 40)))
+    assert w._dock_tab._color == w._ring_color()
+    assert w._dock_tab._color.red() > w._dock_tab._color.blue()

@@ -356,6 +356,7 @@ class NowPlayingWidget(
             return
         self._begin_transition()
         self._apply_cover(cover_bytes)
+        self._sync_dock_tab()  # цвет язычка — по новой обложке
         self.update()
 
     def set_playing(self, is_playing: bool) -> None:
